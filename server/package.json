@@ -18,6 +18,7 @@
     "test:quiz:routes": "node src/utils/testQuizRoutes.js",
     "test:exam:middleware": "node src/utils/testExamSessionMiddleware.js",
     "test:exam:entry": "node src/utils/testExamEntry.js",
+    "test:exam:answers": "node src/utils/testExamAnswerSaving.js",
     "seed:admin": "node src/utils/seedAdmin.js"
   },
   "keywords": [],

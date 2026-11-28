@@ -376,8 +376,225 @@ const verifyStart = async (req, res) => {
   }
 };
 
+// ─── PATCH /api/exams/attempts/:attemptId/answers ────────────────────────────
+
+/**
+ * Real-time answer saving and server-side timer enforcement (Task 3).
+ * Protected by verifyExamSession middleware.
+ *
+ * Guarantees:
+ * - Rechecks authoritative server time immediately before persistence.
+ * - Client-supplied timers or timestamps are strictly ignored.
+ * - Rejects any unexpected or extra fields in the request body.
+ * - Validates questionId against the student's assignedQuestionOrder.
+ * - Validates selectedOptionId against the student's assignedOptionOrder (or allows null for clearing).
+ * - Bounded retries with atomic updates prevent duplicate answers under race conditions.
+ * - Preserves answers to all other questions.
+ * - Rejects modifications if attempt status is completed or terminated.
+ * - Never evaluates answers or exposes correctOptionId / evaluation data.
+ */
+const saveAnswer = async (req, res) => {
+  try {
+    const { attemptId } = req.params;
+
+    if (!isValidObjectId(attemptId)) {
+      return res.status(400).json({ success: false, message: 'Invalid attempt ID format.' });
+    }
+
+    // ── 1. Request body validation ───────────────────────────────────────────
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Request body must be a valid JSON object.',
+      });
+    }
+
+    // Reject missing, malformed or unexpected request fields
+    const allowedKeys = ['questionId', 'selectedOptionId'];
+    const bodyKeys = Object.keys(req.body);
+    const unexpectedKeys = bodyKeys.filter((key) => !allowedKeys.includes(key));
+    if (unexpectedKeys.length > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Unexpected field(s) in request body: ${unexpectedKeys.join(', ')}.`,
+      });
+    }
+
+    const { questionId, selectedOptionId } = req.body;
+
+    if (!questionId || typeof questionId !== 'string' || !isValidObjectId(questionId.trim())) {
+      return res.status(400).json({
+        success: false,
+        message: 'A valid questionId is required.',
+      });
+    }
+
+    // selectedOptionId must be a non-empty string or explicit null
+    if (selectedOptionId !== null && typeof selectedOptionId !== 'string') {
+      return res.status(400).json({
+        success: false,
+        message: 'selectedOptionId must be a valid option ID string or null.',
+      });
+    }
+
+    if (typeof selectedOptionId === 'string' && !selectedOptionId.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: 'selectedOptionId cannot be an empty whitespace string.',
+      });
+    }
+
+    const trimmedQuestionId = questionId.trim();
+    const trimmedOptionId = selectedOptionId !== null ? selectedOptionId.trim() : null;
+
+    // ── 2. Validate question belongs to assignedQuestionOrder ────────────────
+    const attempt = req.examAttempt;
+    const isAssigned = (attempt.assignedQuestionOrder || []).some(
+      (qId) => qId.toString() === trimmedQuestionId
+    );
+
+    if (!isAssigned) {
+      return res.status(400).json({
+        success: false,
+        message: 'Question is not part of this examination attempt.',
+      });
+    }
+
+    // ── 3. Validate option belongs to assigned question's option allocation ──
+    if (trimmedOptionId !== null) {
+      const optionEntry = (attempt.assignedOptionOrder || []).find(
+        (entry) => entry.questionId.toString() === trimmedQuestionId
+      );
+
+      const isValidOption =
+        optionEntry &&
+        Array.isArray(optionEntry.shuffledOptionIds) &&
+        optionEntry.shuffledOptionIds.includes(trimmedOptionId);
+
+      if (!isValidOption) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid option selected for this question.',
+        });
+      }
+    }
+
+    // ── 4. Authoritative server-side timer enforcement ───────────────────────
+    // Never trust frontend timers. Recheck server time immediately before DB write.
+    const quiz = req.examQuiz;
+    const examExpiresAt = calculateExamExpiry(attempt.startTime, quiz.duration, quiz.endTime);
+    const now = Date.now();
+
+    // Answer editing strictly closes at examExpiresAt (60s grace does NOT apply to answers)
+    if (now > examExpiresAt.getTime()) {
+      return res.status(403).json({
+        success: false,
+        message: 'Examination time has expired. Answer editing is closed.',
+      });
+    }
+
+    // ── 5. Atomic persistence with bounded retries for concurrency ───────────
+    const questionObjectId = new mongoose.Types.ObjectId(trimmedQuestionId);
+    const maxRetries = 3;
+    let updatedAttempt = null;
+    const serverSavedAt = new Date();
+
+    for (let retry = 0; retry < maxRetries; retry++) {
+      // Re-verify timer before each write iteration
+      if (Date.now() > examExpiresAt.getTime()) {
+        return res.status(403).json({
+          success: false,
+          message: 'Examination time has expired. Answer editing is closed.',
+        });
+      }
+
+      // Step A: Attempt to update an existing answer in the array
+      updatedAttempt = await Attempt.findOneAndUpdate(
+        {
+          _id: attempt._id,
+          status: 'in-progress',
+          'submittedAnswers.questionId': questionObjectId,
+        },
+        {
+          $set: {
+            'submittedAnswers.$.selectedOptionId': trimmedOptionId,
+            'submittedAnswers.$.isCorrect': null,
+            'submittedAnswers.$.marksAwarded': 0,
+          },
+        },
+        { new: true }
+      );
+
+      if (updatedAttempt) {
+        break; // Successfully updated existing answer
+      }
+
+      // Step B: Question not yet answered — atomically push new entry with unique guard
+      updatedAttempt = await Attempt.findOneAndUpdate(
+        {
+          _id: attempt._id,
+          status: 'in-progress',
+          'submittedAnswers.questionId': { $ne: questionObjectId }, // Concurrency guard
+        },
+        {
+          $push: {
+            submittedAnswers: {
+              questionId: questionObjectId,
+              selectedOptionId: trimmedOptionId,
+              isCorrect: null,
+              marksAwarded: 0,
+            },
+          },
+        },
+        { new: true }
+      );
+
+      if (updatedAttempt) {
+        break; // Successfully pushed new answer
+      }
+
+      // If both update and push returned null, check if attempt is still in-progress
+      const currentAttempt = await Attempt.findById(attempt._id);
+      if (!currentAttempt || currentAttempt.status !== 'in-progress') {
+        return res.status(409).json({
+          success: false,
+          message: `Attempt is no longer active. Current status: ${currentAttempt ? currentAttempt.status : 'not found'}.`,
+        });
+      }
+
+      // If still in-progress, another concurrent request pushed the questionId
+      // between Step A and Step B. The next retry iteration will hit Step A.
+    }
+
+    if (!updatedAttempt) {
+      return res.status(409).json({
+        success: false,
+        message: 'Failed to save answer due to concurrent update conflicts. Please retry.',
+      });
+    }
+
+    // ── 6. Response strictly free of answer keys / scores ────────────────────
+    return res.status(200).json({
+      success: true,
+      message: 'Answer saved successfully',
+      data: {
+        questionId: trimmedQuestionId,
+        selectedOptionId: trimmedOptionId,
+        savedAt: serverSavedAt,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to save answer.',
+      error: error.message,
+    });
+  }
+};
+
 module.exports = {
   getPublicInfo,
   verifyStart,
+  saveAnswer,
 };
 
