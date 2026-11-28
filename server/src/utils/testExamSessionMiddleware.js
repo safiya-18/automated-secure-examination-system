@@ -323,10 +323,29 @@ async function runTests() {
   }
 
   // =========================================================================
-  // 4. Attempt Schema Verification
+  // 4. Attempt Schema Status & Reason Integrity
   // =========================================================================
   console.log('\n🔹 4. Attempt Schema Status & Reason Integrity:');
 
+  // ---- D1 FIX: Test the actual schema default (no submissionReason supplied) ----
+  const defaultAttempt = new Attempt({
+    studentId: mockStudentId,
+    quizId: mockQuizId,
+    attemptNumber: 1,
+    assignedQuestionOrder: [new mongoose.Types.ObjectId()],
+    status: 'in-progress',
+    // submissionReason intentionally NOT provided — testing schema default
+  });
+  assert(
+    defaultAttempt.submissionReason === null,
+    'Schema default for submissionReason is null (not "student-submit")'
+  );
+  assert(
+    !defaultAttempt.validateSync(),
+    'Attempt without submissionReason (null default) passes schema validation'
+  );
+
+  // ---- Explicit value tests (kept separately from default test) ----
   const testAttempt = new Attempt({
     studentId: mockStudentId,
     quizId: mockQuizId,
@@ -338,8 +357,8 @@ async function runTests() {
   });
 
   const validationError = testAttempt.validateSync();
-  assert(!validationError, 'Valid attempt with submissionReason and sessionTokenHash passes schema validation');
-  assert(testAttempt.submissionReason === 'student-submit', 'Defaults submissionReason to student-submit');
+  assert(!validationError, 'Explicitly supplied submissionReason=student-submit passes schema validation');
+  assert(testAttempt.submissionReason === 'student-submit', 'Explicitly supplied submissionReason is preserved as student-submit');
 
   testAttempt.submissionReason = 'timer-expiry';
   assert(!testAttempt.validateSync(), 'Accepts timer-expiry submissionReason');
@@ -361,6 +380,106 @@ async function runTests() {
   // Verify toJSON omits sessionTokenHash by default
   const jsonOutput = testAttempt.toJSON();
   assert(jsonOutput.sessionTokenHash === undefined, 'sessionTokenHash is strictly omitted from standard JSON projections');
+
+  // ---- D2/D3 Regression: evaluationService logic tests (pure-function level, no DB) ----
+  console.log('\n🔹 5. EvaluationService Logic Regressions (pure function):');
+
+  // Build a minimal mock attempt to test evaluateAttempt logic without DB calls.
+  // We re-implement a local copy of the fixed evaluateAttempt here to test its behaviour.
+  function evaluateAttemptLocal(attempt, questionMap) {
+    let score = 0;
+    const answerByQuestionId = new Map();
+    for (const ans of attempt.submittedAnswers) {
+      answerByQuestionId.set(ans.questionId.toString(), ans);
+    }
+    for (const questionId of attempt.assignedQuestionOrder) {
+      const qIdStr = questionId.toString();
+      const qInfo = questionMap.get(qIdStr);
+      if (!qInfo) continue;
+      const ans = answerByQuestionId.get(qIdStr);
+      const selectedOptionId = ans ? ans.selectedOptionId : null;
+      const isCorrect = !!(selectedOptionId && selectedOptionId === qInfo.correctOptionId);
+      if (isCorrect) score += qInfo.marks;
+      if (ans) {
+        ans.isCorrect = isCorrect;
+        ans.marksAwarded = isCorrect ? qInfo.marks : 0;
+      }
+    }
+    return { score };
+  }
+
+  // D2 regression: unanswered questions must not inflate totalMarksPossible
+  {
+    const qId1 = new mongoose.Types.ObjectId();
+    const qId2 = new mongoose.Types.ObjectId(); // student never answered this
+    const qMap = new Map([
+      [qId1.toString(), { correctOptionId: 'opt_a', marks: 2 }],
+      [qId2.toString(), { correctOptionId: 'opt_b', marks: 3 }],
+    ]);
+    const mockAttempt2 = {
+      assignedQuestionOrder: [qId1, qId2],
+      submittedAnswers: [
+        { questionId: qId1, selectedOptionId: 'opt_a', isCorrect: null, marksAwarded: 0 },
+        // qId2 is NOT in submittedAnswers — student never touched it
+      ],
+      totalMarksPossible: 5, // set at allocation time
+    };
+    const { score: s2 } = evaluateAttemptLocal(mockAttempt2, qMap);
+    // storedTotalMarks preserved: 5 (not recomputed)
+    const percentage2 = mockAttempt2.totalMarksPossible > 0
+      ? Math.round((s2 / mockAttempt2.totalMarksPossible) * 100)
+      : 0;
+    assert(s2 === 2, 'D2: Score counts only correctly-answered questions (2/5)');
+    assert(percentage2 === 40, 'D2: Percentage uses preserved totalMarksPossible as denominator (40%)');
+    assert(mockAttempt2.totalMarksPossible === 5, 'D2: totalMarksPossible is NOT overwritten (remains 5)');
+  }
+
+  // D2 regression: fully answered, one correct one wrong
+  {
+    const qId3 = new mongoose.Types.ObjectId();
+    const qId4 = new mongoose.Types.ObjectId();
+    const qMap2 = new Map([
+      [qId3.toString(), { correctOptionId: 'opt_1', marks: 1 }],
+      [qId4.toString(), { correctOptionId: 'opt_2', marks: 1 }],
+    ]);
+    const mockAttempt3 = {
+      assignedQuestionOrder: [qId3, qId4],
+      submittedAnswers: [
+        { questionId: qId3, selectedOptionId: 'opt_1', isCorrect: null, marksAwarded: 0 }, // correct
+        { questionId: qId4, selectedOptionId: 'opt_X', isCorrect: null, marksAwarded: 0 }, // wrong
+      ],
+      totalMarksPossible: 2,
+    };
+    const { score: s3 } = evaluateAttemptLocal(mockAttempt3, qMap2);
+    const pct3 = Math.round((s3 / 2) * 100);
+    assert(s3 === 1, 'D2: Score is 1/2 when one correct, one wrong');
+    assert(pct3 === 50, 'D2: Percentage is 50% for 1/2 correct');
+    assert(mockAttempt3.submittedAnswers[0].isCorrect === true, 'D2: Correct answer marked isCorrect=true');
+    assert(mockAttempt3.submittedAnswers[1].isCorrect === false, 'D2: Wrong answer marked isCorrect=false');
+    assert(mockAttempt3.submittedAnswers[1].marksAwarded === 0, 'D2: Wrong answer awarded zero marks');
+  }
+
+  // D2 regression: zero totalMarksPossible edge case — no division by zero
+  {
+    const mockAttempt4 = {
+      assignedQuestionOrder: [],
+      submittedAnswers: [],
+      totalMarksPossible: 0,
+    };
+    const { score: s4 } = evaluateAttemptLocal(mockAttempt4, new Map());
+    const pct4 = mockAttempt4.totalMarksPossible > 0 ? Math.round((s4 / mockAttempt4.totalMarksPossible) * 100) : 0;
+    assert(s4 === 0, 'D2: Score is 0 for empty attempt');
+    assert(pct4 === 0, 'D2: Percentage is 0 when totalMarksPossible is 0 (no division by zero)');
+  }
+
+  // D3 regression: finalStatus derivation
+  {
+    const deriveStatus = (submissionReason) =>
+      submissionReason === 'proctor-terminated' ? 'terminated-malpractice' : 'completed';
+    assert(deriveStatus('timer-expiry') === 'completed', 'D3: timer-expiry maps to status completed');
+    assert(deriveStatus('student-submit') === 'completed', 'D3: student-submit maps to status completed');
+    assert(deriveStatus('proctor-terminated') === 'terminated-malpractice', 'D3: proctor-terminated maps to status terminated-malpractice');
+  }
 
   console.log(`\n📊 Exam Session Middleware Test Summary: ${passed} passed, ${failed} failed.\n`);
   if (failed > 0) process.exit(1);

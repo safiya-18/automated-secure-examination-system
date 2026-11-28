@@ -111,7 +111,7 @@ const attemptSchema = new mongoose.Schema(
         values: ['student-submit', 'timer-expiry', 'proctor-terminated'],
         message: '{VALUE} is not a valid submission reason',
       },
-      default: 'student-submit',
+      default: null,
     },
     // Cryptographic hash of the active exam session token (SHA-256)
     // Avoids storing raw tokens in the database; strictly hidden from queries by default.
