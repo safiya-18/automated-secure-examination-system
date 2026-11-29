@@ -21,6 +21,12 @@ const {
 } = require('../controllers/questionController');
 
 const {
+  getQuizResults,
+  getAttemptDetails,
+  releaseQuizResults,
+} = require('../controllers/resultsController');
+
+const {
   verifyToken,
   authorizeRoles,
   enforcePasswordChange,
@@ -73,6 +79,24 @@ const listQuestionRules = [
   param('quizId').isMongoId().withMessage('Invalid Quiz ID format'),
   query('page').optional().isInt({ min: 1 }).withMessage('Page must be a positive integer'),
   query('limit').optional().isInt({ min: 1, max: 100 }).withMessage('Limit must be between 1 and 100'),
+];
+
+// Query validations for listing quiz results (Task 5)
+const listResultsRules = [
+  param('quizId').isMongoId().withMessage('Invalid Quiz ID format'),
+  query('page').optional().isInt({ min: 1 }).withMessage('Page must be a positive integer'),
+  query('limit').optional().isInt({ min: 1, max: 100 }).withMessage('Limit must be between 1 and 100'),
+  query('status')
+    .optional()
+    .isIn(['in-progress', 'completed', 'terminated-malpractice'])
+    .withMessage('Status must be one of: "in-progress", "completed", "terminated-malpractice"'),
+  query('search').optional().trim(),
+];
+
+// Parameter validations for single attempt audit detail (Task 5)
+const attemptDetailsRules = [
+  param('quizId').isMongoId().withMessage('Invalid Quiz ID format'),
+  param('attemptId').isMongoId().withMessage('Invalid Attempt ID format'),
 ];
 
 // Create Quiz schema
@@ -249,6 +273,37 @@ router.patch('/:quizId/status', updateStatusRules, validate, verifyQuizOwnership
 
 // DELETE /:quizId — Delete quiz and associated questions (blocked with HTTP 409 if attempts exist)
 router.delete('/:quizId', quizIdParam, validate, verifyQuizOwnership, checkQuizDeletionLock, deleteQuiz);
+
+// =============================================================================
+// FACULTY RESULTS & ATTEMPT AUDIT ENDPOINTS (Task 5)
+// =============================================================================
+
+// GET /:quizId/results — Faculty assessment results with cohort metrics & student submissions
+router.get(
+  '/:quizId/results',
+  listResultsRules,
+  validate,
+  verifyQuizOwnership,
+  getQuizResults
+);
+
+// PATCH /:quizId/results/release — Protected endpoint to release quiz marks to candidates
+router.patch(
+  '/:quizId/results/release',
+  quizIdParam,
+  validate,
+  verifyQuizOwnership,
+  releaseQuizResults
+);
+
+// GET /:quizId/attempts/:attemptId — Detailed individual attempt audit view
+router.get(
+  '/:quizId/attempts/:attemptId',
+  attemptDetailsRules,
+  validate,
+  verifyQuizOwnership,
+  getAttemptDetails
+);
 
 // =============================================================================
 // QUESTION BANK MANAGEMENT ENDPOINTS

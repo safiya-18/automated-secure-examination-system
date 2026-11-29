@@ -19,6 +19,8 @@
     "test:exam:middleware": "node src/utils/testExamSessionMiddleware.js",
     "test:exam:entry": "node src/utils/testExamEntry.js",
     "test:exam:answers": "node src/utils/testExamAnswerSaving.js",
+    "test:exam:submit": "node src/utils/testExamSubmission.js",
+    "test:exam:results": "node src/utils/testFacultyResults.js",
     "seed:admin": "node src/utils/seedAdmin.js"
   },
   "keywords": [],

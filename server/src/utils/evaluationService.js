@@ -5,8 +5,10 @@
 // against the answer key, computes scores, updates the attempt, clears the session token hash
 // and returns the updated document.
 
+const crypto = require('crypto');
 const mongoose = require('mongoose');
 const { Attempt, Question } = require('../models');
+const { generateReceiptFingerprint } = require('./examToken');
 
 /**
  * Compute score for an attempt by evaluating every assigned question.
@@ -24,7 +26,7 @@ const { Attempt, Question } = require('../models');
  *
  * @param {object} attempt   – Mongoose document with assignedQuestionOrder and submittedAnswers
  * @param {Map}    questionMap – Map<questionId string, { correctOptionId, marks }>
- * @returns {{ score: number, evaluatedAnswers: Array }}
+ * @returns {{ score: number }}
  */
 function evaluateAttempt(attempt, questionMap) {
   let score = 0;
@@ -60,31 +62,75 @@ function evaluateAttempt(attempt, questionMap) {
 }
 
 /**
- * Atomically finalize an attempt after it has expired or the student submitted.
- * The function is idempotent – if the attempt is already `completed` it simply returns
- * the existing document without re‑evaluating.
+ * Atomically finalize an attempt with fencing tokens and crash recovery.
+ *
+ * Guarantees:
+ * 1. Stage 1 Lock: Atomically sets `finalizingAt` and a unique `finalizationToken`, clearing `sessionTokenHash`.
+ * 2. Stale Lock Recovery: If a worker crashed (>30s ago), a new worker can safely recover and re-lock.
+ * 3. Fenced Commit: Stage 2 commit strictly requires matching `finalizationToken`, preventing stale workers from committing.
+ * 4. Never exposes an incomplete attempt as completed; returns `isFinalizationPending: true` if another worker is in-flight.
+ * 5. Deterministic HMAC-SHA256 receiptFingerprint generated and persisted alongside score and evaluated answers.
  *
  * @param {string|mongoose.Types.ObjectId} attemptId
  * @param {object} options
- *   - submissionReason: one of ['student-submit','timer‑expiry','proctor‑terminated']
+ *   - submissionReason: one of ['student-submit','timer-expiry','proctor-terminated']
  *   - finalizedAt: Date (defaults to now)
- * @returns {Promise<Attempt>} the updated attempt document (lean false – full mongoose doc)
+ * @returns {Promise<Attempt>} the updated attempt document
  */
 async function evaluateAndFinalizeAttempt(attemptId, { submissionReason = 'timer-expiry', finalizedAt = new Date() } = {}) {
-  // Find the attempt in a single query ensuring it is still in‑progress.
-  const attempt = await Attempt.findOne({ _id: attemptId, status: 'in-progress' })
-    .select('+sessionTokenHash') // bring token hash so we can clear it later
+  // Check if attempt is already completed or terminated
+  const existingAttempt = await Attempt.findById(attemptId)
+    .select('+finalizingAt +finalizationToken +sessionTokenHash')
     .exec();
 
-  if (!attempt) {
-    // If already completed or terminated, fetch and return it – idempotent behaviour.
-    const existing = await Attempt.findById(attemptId).exec();
-    if (!existing) throw new Error('Attempt not found');
-    return existing;
+  if (!existingAttempt) {
+    throw new Error('Attempt not found');
   }
 
-  // Load all questions for this quiz with the answer key.
-  const questions = await Question.find({ quizId: attempt.quizId })
+  if (existingAttempt.status !== 'in-progress') {
+    return existingAttempt; // Already finalized
+  }
+
+  // ── Stage 1: Atomic Lock Acquisition with Fencing Token ─────────────────────
+  const CRASH_TIMEOUT_MS = 30_000; // 30 seconds stale-lock threshold
+  const now = new Date();
+  const finalizationToken = crypto.randomUUID();
+
+  const lockedAttempt = await Attempt.findOneAndUpdate(
+    {
+      _id: attemptId,
+      status: 'in-progress',
+      $or: [
+        { finalizingAt: null },
+        { finalizingAt: { $lt: new Date(now.getTime() - CRASH_TIMEOUT_MS) } },
+      ],
+    },
+    {
+      $set: {
+        finalizingAt: now,
+        finalizationToken,
+        sessionTokenHash: null, // Revokes active writing sessions immediately
+      },
+    },
+    { new: true }
+  )
+    .select('+finalizingAt +finalizationToken')
+    .exec();
+
+  if (!lockedAttempt) {
+    // Lock acquisition failed: either already finalized, or actively held by another worker
+    const current = await Attempt.findById(attemptId).exec();
+    if (!current) throw new Error('Attempt not found');
+    if (current.status !== 'in-progress' && current.receiptFingerprint) {
+      return current; // Finalized by another concurrent worker
+    }
+    // Another worker is actively finalizing (within the 30s timeout)
+    current.isFinalizationPending = true;
+    return current;
+  }
+
+  // ── Evaluation: Load answer keys and calculate score ────────────────────────
+  const questions = await Question.find({ quizId: lockedAttempt.quizId })
     .select('correctOptionId marks')
     .lean()
     .exec();
@@ -94,44 +140,58 @@ async function evaluateAndFinalizeAttempt(attemptId, { submissionReason = 'timer
     questionMap.set(q._id.toString(), { correctOptionId: q.correctOptionId, marks: q.marks });
   }
 
-  // D2 FIX: Evaluate answers across the full assignedQuestionOrder.
-  // `evaluateAttempt` only returns `score`; it does NOT compute totalMarksPossible.
-  const { score } = evaluateAttempt(attempt, questionMap);
-
-  // D2 FIX: Use the totalMarksPossible stored during allocation — never overwrite it.
-  const storedTotalMarks = attempt.totalMarksPossible || 0;
+  const { score } = evaluateAttempt(lockedAttempt, questionMap);
+  const storedTotalMarks = lockedAttempt.totalMarksPossible || 0;
   const percentage = storedTotalMarks > 0 ? Math.round((score / storedTotalMarks) * 100) : 0;
 
-  // D3 FIX: Derive final status from submissionReason.
-  // Proctor-terminated attempts must have status 'terminated-malpractice', not 'completed'.
   const finalStatus = submissionReason === 'proctor-terminated'
     ? 'terminated-malpractice'
     : 'completed';
 
-  // Build atomic update — single $set; totalMarksPossible is intentionally NOT included.
+  const receiptFingerprint = generateReceiptFingerprint(
+    lockedAttempt._id,
+    lockedAttempt.studentId,
+    finalizedAt
+  );
+
+  // ── Stage 2: Fenced Atomic Commit ──────────────────────────────────────────
   const update = {
     status: finalStatus,
     submissionReason,
     submittedAt: finalizedAt,
     score,
     percentage,
-    // Clear the stored token hash – the session is no longer valid.
+    receiptFingerprint,
+    submittedAnswers: lockedAttempt.submittedAnswers,
+    finalizingAt: null,
+    finalizationToken: null,
     sessionTokenHash: null,
   };
 
-  const updated = await Attempt.findOneAndUpdate(
-    { _id: attemptId, status: 'in-progress' }, // condition ensures we only transition once
+  const finalizedAttempt = await Attempt.findOneAndUpdate(
+    {
+      _id: attemptId,
+      status: 'in-progress',
+      finalizationToken, // FENCE: Only commits if this worker still holds the lock
+    },
     { $set: update },
     { new: true }
   ).exec();
 
-  // If the update returned null, another concurrent process already finalized it.
-  if (!updated) {
-    // Return the now‑finalized attempt.
-    return await Attempt.findById(attemptId).exec();
+  if (!finalizedAttempt) {
+    // We lost the lock to a crash-recovery worker. Fetch authoritative state.
+    const liveAttempt = await Attempt.findById(attemptId).exec();
+    if (liveAttempt && liveAttempt.status !== 'in-progress' && liveAttempt.receiptFingerprint) {
+      return liveAttempt;
+    }
+    // Another worker is still evaluating
+    if (liveAttempt) {
+      liveAttempt.isFinalizationPending = true;
+    }
+    return liveAttempt;
   }
 
-  return updated;
+  return finalizedAttempt;
 }
 
 module.exports = {

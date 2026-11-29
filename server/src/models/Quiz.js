@@ -90,6 +90,20 @@ const quizSchema = new mongoose.Schema(
         default: false,
       },
     },
+    // Explicit Result-Release configuration (Phase 6 Task 5)
+    resultsReleased: {
+      type: Boolean,
+      default: false,
+    },
+    resultsReleasedAt: {
+      type: Date,
+      default: null,
+    },
+    resultsReleasedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
   },
   {
     timestamps: true,

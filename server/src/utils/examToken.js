@@ -4,12 +4,48 @@ const jwt = require('jsonwebtoken');
 /**
  * Secret used strictly for signing and verifying ephemeral exam session tokens.
  * Kept completely separate from the general user authentication JWT secret.
+ *
+ * Security Invariant:
+ * In production (NODE_ENV === 'production'), a missing secret throws a fatal configuration error.
+ * In development/test environments, a clearly marked development fallback is permitted.
  */
 const getExamSessionSecret = () => {
-  return (
+  const secret =
     process.env.EXAM_SESSION_SECRET ||
-    (process.env.JWT_SECRET ? `${process.env.JWT_SECRET}_exam_session` : 'exam_session_secret_default_fallback')
-  );
+    (process.env.JWT_SECRET ? `${process.env.JWT_SECRET}_exam_session` : null);
+
+  if (!secret) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error(
+        'FATAL CONFIGURATION ERROR: EXAM_SESSION_SECRET or JWT_SECRET must be explicitly defined in production.'
+      );
+    }
+    return 'dev_insecure_exam_session_secret_fallback';
+  }
+  return secret;
+};
+
+/**
+ * Dedicated secret used strictly for signing and verifying receipt fingerprints.
+ *
+ * Security Invariant:
+ * In production (NODE_ENV === 'production'), a missing secret throws a fatal configuration error.
+ * In development/test environments, a clearly marked development fallback is permitted.
+ */
+const getReceiptHmacSecret = () => {
+  const secret =
+    process.env.RECEIPT_HMAC_SECRET ||
+    (process.env.JWT_SECRET ? `${process.env.JWT_SECRET}_receipt_hmac` : null);
+
+  if (!secret) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error(
+        'FATAL CONFIGURATION ERROR: RECEIPT_HMAC_SECRET or JWT_SECRET must be explicitly defined in production.'
+      );
+    }
+    return 'dev_insecure_receipt_hmac_secret_fallback';
+  }
+  return secret;
 };
 
 /**
@@ -104,11 +140,11 @@ const generateExamSessionToken = ({ attemptId, studentId, quizId, expiresAt }) =
  * @param {string} token
  * @returns {object|null} Decoded token payload or null
  */
-const verifyExamSessionToken = (token) => {
+const verifyExamSessionToken = (token, options = {}) => {
   if (!token || typeof token !== 'string') return null;
 
   try {
-    const decoded = jwt.verify(token, getExamSessionSecret());
+    const decoded = jwt.verify(token, getExamSessionSecret(), options);
 
     // Strict type check to prevent cross-purpose token usage
     if (!decoded || decoded.type !== 'exam_session') {
@@ -125,11 +161,79 @@ const verifyExamSessionToken = (token) => {
   }
 };
 
+/**
+ * Generates an immutable, cryptographically authenticated receipt fingerprint using HMAC-SHA256.
+ *
+ * @param {string|mongoose.Types.ObjectId} attemptId
+ * @param {string|mongoose.Types.ObjectId} studentId
+ * @param {Date|string} submittedAt
+ * @returns {string} Hex-encoded HMAC-SHA256 signature
+ */
+const generateReceiptFingerprint = (attemptId, studentId, submittedAt) => {
+  if (!attemptId || !studentId || !submittedAt) {
+    throw new Error('attemptId, studentId, and submittedAt are required to generate receipt fingerprint');
+  }
+  const dateStr = submittedAt instanceof Date ? submittedAt.toISOString() : new Date(submittedAt).toISOString();
+  const payload = `${attemptId.toString()}:${studentId.toString()}:${dateStr}`;
+  return crypto.createHmac('sha256', getReceiptHmacSecret()).update(payload).digest('hex');
+};
+
+/**
+ * Generates a scoped, read-only receipt retrieval token.
+ * Valid for 30 days.
+ *
+ * @param {object} params
+ * @param {string|mongoose.Types.ObjectId} params.attemptId
+ * @param {string|mongoose.Types.ObjectId} params.studentId
+ * @param {string|mongoose.Types.ObjectId} params.quizId
+ * @param {string} params.receiptFingerprint
+ * @returns {string} Signed JWT receipt token
+ */
+const generateReceiptToken = ({ attemptId, studentId, quizId, receiptFingerprint }) => {
+  if (!attemptId || !studentId || !quizId || !receiptFingerprint) {
+    throw new Error('attemptId, studentId, quizId, and receiptFingerprint are required to generate receipt token');
+  }
+  const payload = {
+    attemptId: attemptId.toString(),
+    studentId: studentId.toString(),
+    quizId: quizId.toString(),
+    receiptFingerprint: receiptFingerprint.toString(),
+    type: 'receipt_view',
+  };
+  return jwt.sign(payload, getExamSessionSecret(), { expiresIn: '30d' });
+};
+
+/**
+ * Verifies a receipt retrieval token.
+ *
+ * @param {string} token
+ * @returns {object|null} Decoded token payload or null
+ */
+const verifyReceiptToken = (token) => {
+  if (!token || typeof token !== 'string') return null;
+  try {
+    const decoded = jwt.verify(token, getExamSessionSecret());
+    if (!decoded || decoded.type !== 'receipt_view') {
+      return null;
+    }
+    if (!decoded.attemptId || !decoded.studentId || !decoded.receiptFingerprint) {
+      return null;
+    }
+    return decoded;
+  } catch (error) {
+    return null;
+  }
+};
+
 module.exports = {
   getExamSessionSecret,
+  getReceiptHmacSecret,
   hashSessionToken,
   calculateExamExpiry,
   generateExamSessionToken,
   verifyExamSessionToken,
+  generateReceiptFingerprint,
+  generateReceiptToken,
+  verifyReceiptToken,
 };
 

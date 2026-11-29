@@ -13,9 +13,13 @@
  */
 
 const mongoose = require('mongoose');
-const { Quiz, Question, Attempt, User } = require('../models');
+const { Quiz, Question, Attempt, User, MalpracticeLog } = require('../models');
 const quizService = require('../utils/quizService');
-const { calculateExamExpiry, generateExamSessionToken } = require('../utils/examToken');
+const {
+  calculateExamExpiry,
+  generateExamSessionToken,
+  generateReceiptToken,
+} = require('../utils/examToken');
 const { evaluateAndFinalizeAttempt } = require('../utils/evaluationService');
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -513,6 +517,7 @@ const saveAnswer = async (req, res) => {
         {
           _id: attempt._id,
           status: 'in-progress',
+          finalizingAt: null,
           'submittedAnswers.questionId': questionObjectId,
         },
         {
@@ -534,6 +539,7 @@ const saveAnswer = async (req, res) => {
         {
           _id: attempt._id,
           status: 'in-progress',
+          finalizingAt: null,
           'submittedAnswers.questionId': { $ne: questionObjectId }, // Concurrency guard
         },
         {
@@ -554,11 +560,11 @@ const saveAnswer = async (req, res) => {
       }
 
       // If both update and push returned null, check if attempt is still in-progress
-      const currentAttempt = await Attempt.findById(attempt._id);
-      if (!currentAttempt || currentAttempt.status !== 'in-progress') {
+      const currentAttempt = await Attempt.findById(attempt._id).select('+finalizingAt');
+      if (!currentAttempt || currentAttempt.status !== 'in-progress' || currentAttempt.finalizingAt) {
         return res.status(409).json({
           success: false,
-          message: `Attempt is no longer active. Current status: ${currentAttempt ? currentAttempt.status : 'not found'}.`,
+          message: `Attempt is no longer active for answer editing. Current status: ${currentAttempt ? currentAttempt.status : 'not found'}.`,
         });
       }
 
@@ -592,9 +598,565 @@ const saveAnswer = async (req, res) => {
   }
 };
 
+// ─── Helpers for Telemetry & Receipt Recovery ────────────────────────────────
+
+/**
+ * Derives trusted server-side severity mapping based on malpractice eventType.
+ * Client-supplied severity is never trusted directly.
+ */
+function deriveSeverity(eventType) {
+  switch (eventType) {
+    case 'DEVTOOLS_OPEN':
+    case 'MULTIPLE_FACES':
+      return 'CRITICAL';
+    case 'NO_FACE':
+    case 'AUDIO_ANOMALY':
+      return 'HIGH';
+    case 'FULLSCREEN_EXIT':
+    case 'TAB_SWITCH':
+      return 'MEDIUM';
+    case 'PAGE_HIDDEN':
+    case 'WINDOW_BLUR':
+    default:
+      return 'LOW';
+  }
+}
+
+/**
+ * Verifies whether an attempt document represents a genuinely finalized, complete attempt.
+ *
+ * Requirements for successful receipt issuance (HTTP 200):
+ * 1. Status must be strictly 'completed' or 'terminated-malpractice'.
+ * 2. receiptFingerprint must exist and be non-empty.
+ * 3. submittedAt must exist as a valid date.
+ */
+function isCompleteFinalization(doc) {
+  if (!doc) return false;
+  const isFinalStatus = doc.status === 'completed' || doc.status === 'terminated-malpractice';
+  return isFinalStatus && Boolean(doc.receiptFingerprint) && Boolean(doc.submittedAt);
+}
+
+/**
+ * ARCHITECTURAL LIMITATION & SINGLE-PROCESS NOTICE:
+ * The current rate limiter is an in-memory Map scoped strictly to a single Node.js process.
+ * In a multi-instance or clustered production deployment, rate limits will NOT be
+ * shared across worker processes or server nodes.
+ * Distributed rate limiting (e.g., via Redis or atomic MongoDB token buckets) is
+ * deferred to a future infrastructure milestone.
+ */
+const recoveryRateLimiter = new Map();
+const MAX_RECOVERY_ATTEMPTS = 5;
+const RECOVERY_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+
+function checkRateLimit(key) {
+  const now = Date.now();
+  const entry = recoveryRateLimiter.get(key);
+  if (!entry) return { allowed: true };
+  if (now > entry.resetAt) {
+    recoveryRateLimiter.delete(key);
+    return { allowed: true };
+  }
+  if (entry.count >= MAX_RECOVERY_ATTEMPTS) {
+    return { allowed: false, retryAfterSeconds: Math.ceil((entry.resetAt - now) / 1000) };
+  }
+  return { allowed: true };
+}
+
+function recordFailedAttempt(key) {
+  const now = Date.now();
+  const entry = recoveryRateLimiter.get(key);
+  if (!entry || now > entry.resetAt) {
+    recoveryRateLimiter.set(key, { count: 1, resetAt: now + RECOVERY_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function resetRateLimit(key) {
+  recoveryRateLimiter.delete(key);
+}
+
+// ─── POST /api/exams/attempts/:attemptId/submit ──────────────────────────────
+
+/**
+ * Examination submission endpoint.
+ * Protected by verifyExamSession middleware.
+ *
+ * Guarantees:
+ * - Idempotent receipt return if already finalized.
+ * - Server timer enforcement with 60-second submission transmission grace period.
+ * - Submissions arriving past grace window are forced to 'timer-expiry'.
+ * - Atomic evaluation and receipt fingerprint persistence via evaluateAndFinalizeAttempt.
+ * - HTTP 202 if another worker is actively in-flight finalizing.
+ * - Zero score/answer key exposure in response.
+ */
+const submitExam = async (req, res) => {
+  try {
+    const { attemptId } = req.params;
+
+    if (!isValidObjectId(attemptId)) {
+      return res.status(400).json({ success: false, message: 'Invalid attempt ID format.' });
+    }
+
+    const attempt = req.examAttempt;
+
+    // Idempotent return if already finalized
+    if (attempt.status !== 'in-progress') {
+      if (!isCompleteFinalization(attempt)) {
+        return res.status(500).json({
+          success: false,
+          message: 'Examination attempt is finalized but missing required verification metadata.',
+        });
+      }
+
+      const receiptToken = generateReceiptToken({
+        attemptId: attempt._id,
+        studentId: attempt.studentId,
+        quizId: attempt.quizId,
+        receiptFingerprint: attempt.receiptFingerprint,
+      });
+
+      return res.status(200).json({
+        success: true,
+        message:
+          attempt.status === 'terminated-malpractice'
+            ? 'Examination was terminated due to proctoring violations.'
+            : 'Examination completed and submitted successfully.',
+        data: {
+          attemptId: attempt._id,
+          attemptNumber: attempt.attemptNumber,
+          submittedAt: attempt.submittedAt,
+          receiptFingerprint: attempt.receiptFingerprint,
+          status: attempt.status,
+          receiptToken,
+        },
+      });
+    }
+
+    // Determine authoritative timing and grace window
+    const examExpiresAt = req.examTiming.examExpiresAt;
+    const graceCutoff = examExpiresAt.getTime() + 60_000;
+    const now = Date.now();
+    const isLate = now > graceCutoff || req.examTiming.isLateToken;
+    const submissionReason = isLate ? 'timer-expiry' : 'student-submit';
+    const finalizedAt = isLate ? new Date(graceCutoff) : new Date(now);
+
+    const result = await evaluateAndFinalizeAttempt(attempt._id, {
+      submissionReason,
+      finalizedAt,
+    });
+
+    if (!result || result.isFinalizationPending || result.status === 'in-progress') {
+      return res.status(202).json({
+        success: false,
+        pending: true,
+        message: 'Examination finalization is in progress. Please check back momentarily.',
+        retryAfterSeconds: 2,
+      });
+    }
+
+    if (!isCompleteFinalization(result)) {
+      return res.status(500).json({
+        success: false,
+        message: 'Examination finalization did not produce complete receipt metadata.',
+      });
+    }
+
+    const receiptToken = generateReceiptToken({
+      attemptId: result._id,
+      studentId: result.studentId,
+      quizId: result.quizId,
+      receiptFingerprint: result.receiptFingerprint,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message:
+        result.status === 'terminated-malpractice'
+          ? 'Examination was terminated due to proctoring violations.'
+          : 'Examination completed and submitted successfully.',
+      data: {
+        attemptId: result._id,
+        attemptNumber: result.attemptNumber,
+        submittedAt: result.submittedAt,
+        receiptFingerprint: result.receiptFingerprint,
+        status: result.status,
+        receiptToken,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to process examination submission.',
+      error: error.message,
+    });
+  }
+};
+
+// ─── POST /api/exams/attempts/:attemptId/telemetry ───────────────────────────
+
+/**
+ * Malpractice telemetry logging endpoint.
+ * Protected by verifyExamSession middleware.
+ *
+ * Guarantees:
+ * - Rolling-window continuous deduplication (2500ms sliding window).
+ * - Client-supplied student/quiz/attempt/severity discarded in favor of authoritative server derivation.
+ * - Increments violationCount atomically only for non-debounced events.
+ * - Proctoring auto-termination when violationCount crosses threshold.
+ */
+const recordTelemetry = async (req, res) => {
+  try {
+    const { attemptId } = req.params;
+
+    if (!isValidObjectId(attemptId)) {
+      return res.status(400).json({ success: false, message: 'Invalid attempt ID format.' });
+    }
+
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return res.status(400).json({ success: false, message: 'Request body must be a valid JSON object.' });
+    }
+
+    const allowedKeys = ['eventType', 'eventDescription'];
+    const bodyKeys = Object.keys(req.body);
+    const unexpectedKeys = bodyKeys.filter((k) => !allowedKeys.includes(k));
+    if (unexpectedKeys.length > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Unexpected field(s) in request body: ${unexpectedKeys.join(', ')}.`,
+      });
+    }
+
+    const { eventType, eventDescription } = req.body;
+
+    const validEventTypes = [
+      'TAB_SWITCH',
+      'PAGE_HIDDEN',
+      'WINDOW_BLUR',
+      'FULLSCREEN_EXIT',
+      'DEVTOOLS_OPEN',
+      'MULTIPLE_FACES',
+      'NO_FACE',
+      'AUDIO_ANOMALY',
+      'OTHER',
+    ];
+
+    if (!eventType || typeof eventType !== 'string' || !validEventTypes.includes(eventType.trim())) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid or missing eventType. Must be one of: ${validEventTypes.join(', ')}.`,
+      });
+    }
+
+    if (!eventDescription || typeof eventDescription !== 'string' || !eventDescription.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: 'eventDescription is required and must be a non-empty string.',
+      });
+    }
+
+    if (eventDescription.trim().length > 500) {
+      return res.status(400).json({
+        success: false,
+        message: 'eventDescription cannot exceed 500 characters.',
+      });
+    }
+
+    const trimmedEventType = eventType.trim();
+    const trimmedDescription = eventDescription.trim();
+    const attempt = req.examAttempt;
+
+    // Continuous rolling-window debounce: 2500ms sliding window with finalizingAt guard
+    const DEBOUNCE_WINDOW_MS = 2500;
+    const now = new Date();
+    const windowStart = new Date(now.getTime() - DEBOUNCE_WINDOW_MS);
+    const fieldPath = `telemetryDebounce.${trimmedEventType}`;
+
+    const updatedAttempt = await Attempt.findOneAndUpdate(
+      {
+        _id: attempt._id,
+        status: 'in-progress',
+        finalizingAt: null, // Concurrency Guard: reject increment if attempt is finalizing
+        $or: [
+          { [fieldPath]: { $exists: false } },
+          { [fieldPath]: null },
+          { [fieldPath]: { $lt: windowStart } },
+        ],
+      },
+      {
+        $inc: { violationCount: 1 },
+        $set: { [fieldPath]: now },
+      },
+      { new: true }
+    );
+
+    // If atomic update returned null, inspect the live attempt state to distinguish debounce from finalization/completion
+    if (!updatedAttempt) {
+      const currentAttempt = await Attempt.findById(attempt._id).select('+finalizingAt');
+      if (!currentAttempt || currentAttempt.status !== 'in-progress' || currentAttempt.finalizingAt) {
+        return res.status(409).json({
+          success: false,
+          message: `Attempt is no longer active for telemetry. Status: ${currentAttempt ? currentAttempt.status : 'not found'}${currentAttempt && currentAttempt.finalizingAt ? ' (finalizing)' : ''}.`,
+        });
+      }
+
+      // Live attempt is genuinely active and in-progress: this was a true rolling-window debounce
+      await MalpracticeLog.create({
+        studentId: req.examStudent._id,
+        quizId: req.examQuiz._id,
+        attemptId: attempt._id,
+        eventType: trimmedEventType,
+        eventDescription: trimmedDescription,
+        severity: deriveSeverity(trimmedEventType),
+        timestamp: now,
+        isDebounced: true,
+      });
+
+      return res.status(200).json({
+        success: true,
+        logged: true,
+        debounced: true,
+        terminated: false,
+        violationCount: currentAttempt.violationCount,
+      });
+    }
+
+    const violationCount = updatedAttempt.violationCount;
+
+    // Normal non-debounced telemetry write
+    await MalpracticeLog.create({
+      studentId: req.examStudent._id,
+      quizId: req.examQuiz._id,
+      attemptId: attempt._id,
+      eventType: trimmedEventType,
+      eventDescription: trimmedDescription,
+      severity: deriveSeverity(trimmedEventType),
+      timestamp: now,
+      isDebounced: false,
+    });
+
+    // Check auto-submission threshold
+    const proctoring = req.examQuiz.proctoringSettings || {};
+    if (proctoring.autoSubmitOnMaxViolations && violationCount >= proctoring.maxViolationsAllowed) {
+      await evaluateAndFinalizeAttempt(attempt._id, {
+        submissionReason: 'proctor-terminated',
+        finalizedAt: now,
+      });
+
+      return res.status(200).json({
+        success: true,
+        logged: true,
+        debounced: false,
+        terminated: true,
+        violationCount,
+        message: 'Examination terminated due to exceeding maximum allowed malpractice violations.',
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      logged: true,
+      debounced: false,
+      terminated: false,
+      violationCount,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to record proctoring telemetry.',
+      error: error.message,
+    });
+  }
+};
+
+// ─── GET /api/exams/attempts/:attemptId/receipt ──────────────────────────────
+
+/**
+ * Authenticated receipt retrieval via receipt token or exam session token.
+ * Protected by verifyReceiptAuth middleware.
+ */
+const getReceipt = async (req, res) => {
+  try {
+    const attempt = req.examAttempt;
+
+    if (attempt.status === 'in-progress' || !attempt.receiptFingerprint) {
+      return res.status(409).json({
+        success: false,
+        message: 'Attempt has not yet been finalized.',
+      });
+    }
+
+    const quiz = await Quiz.findById(attempt.quizId).lean();
+    const student = await User.findById(attempt.studentId).lean();
+
+    const isReleased = Boolean(quiz && quiz.resultsReleased);
+
+    const responseData = {
+      attemptId: attempt._id,
+      attemptNumber: attempt.attemptNumber,
+      quizId: attempt.quizId,
+      quizTitle: quiz ? quiz.title : '',
+      studentName: student ? student.name : '',
+      usn: student ? student.usn : '',
+      submittedAt: attempt.submittedAt,
+      receiptFingerprint: attempt.receiptFingerprint,
+      status: attempt.status,
+      resultsReleased: isReleased,
+    };
+
+    // Include candidate scores strictly when faculty has officially released results
+    if (isReleased) {
+      responseData.resultsReleasedAt = quiz.resultsReleasedAt || null;
+      responseData.result = {
+        score: attempt.score || 0,
+        totalMarksPossible: attempt.totalMarksPossible || 0,
+        percentage: attempt.percentage || 0,
+      };
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: responseData,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to retrieve examination receipt.',
+      error: error.message,
+    });
+  }
+};
+
+// ─── POST /api/exams/attempts/:attemptId/receipt ─────────────────────────────
+
+/**
+ * Zero-token long-term receipt recovery via USN + Name + registered email triad.
+ * Includes rate limiting against brute-force attacks.
+ *
+ * ARCHITECTURAL LIMITATION & COMPLIANCE NOTICE:
+ * USN + full name + registered email verification provides a restricted zero-token
+ * recovery mechanism for Phase 6 without requiring external SMTP infrastructure.
+ * This is not equivalent to out-of-band email OTP verification.
+ * Dedicated email OTP verification is deferred to the subsequent administrative communications milestone.
+ */
+const recoverReceipt = async (req, res) => {
+  try {
+    const { attemptId } = req.params;
+
+    if (!isValidObjectId(attemptId)) {
+      return res.status(400).json({ success: false, message: 'Invalid attempt ID format.' });
+    }
+
+    // Rate limiting key: IP + attemptId
+    const rateLimitKey = `${req.ip || 'unknown'}:${attemptId}`;
+    const rateCheck = checkRateLimit(rateLimitKey);
+    if (!rateCheck.allowed) {
+      return res.status(429).json({
+        success: false,
+        message: `Too many failed recovery attempts. Please try again in ${rateCheck.retryAfterSeconds} seconds.`,
+      });
+    }
+
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return res.status(400).json({ success: false, message: 'Request body must be a valid JSON object.' });
+    }
+
+    const { usn, studentName, email } = req.body;
+
+    if (
+      !usn || typeof usn !== 'string' || !usn.trim() ||
+      !studentName || typeof studentName !== 'string' || !studentName.trim() ||
+      !email || typeof email !== 'string' || !email.trim()
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'usn, studentName, and email are required for receipt recovery.',
+      });
+    }
+
+    const normalizedUsn = usn.trim().toUpperCase();
+    const normalizedName = normalizeName(studentName);
+    const normalizedEmail = email.trim().toLowerCase();
+
+    // Verify student identity triad
+    const student = await User.findOne({
+      usn: normalizedUsn,
+      role: 'student',
+      accountStatus: 'active',
+    });
+
+    if (
+      !student ||
+      normalizeName(student.name) !== normalizedName ||
+      student.email.toLowerCase() !== normalizedEmail
+    ) {
+      recordFailedAttempt(rateLimitKey);
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid student verification credentials.',
+      });
+    }
+
+    const attempt = await Attempt.findById(attemptId);
+    if (!attempt || attempt.studentId.toString() !== student._id.toString()) {
+      recordFailedAttempt(rateLimitKey);
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid student verification credentials.',
+      });
+    }
+
+    if (attempt.status === 'in-progress' || !attempt.receiptFingerprint) {
+      return res.status(409).json({
+        success: false,
+        message: 'Attempt has not yet been finalized.',
+      });
+    }
+
+    // Success: reset rate limit
+    resetRateLimit(rateLimitKey);
+
+    const quiz = await Quiz.findById(attempt.quizId).lean();
+    const receiptToken = generateReceiptToken({
+      attemptId: attempt._id,
+      studentId: student._id,
+      quizId: attempt.quizId,
+      receiptFingerprint: attempt.receiptFingerprint,
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        attemptId: attempt._id,
+        attemptNumber: attempt.attemptNumber,
+        quizId: attempt.quizId,
+        quizTitle: quiz ? quiz.title : '',
+        studentName: student.name,
+        usn: student.usn,
+        submittedAt: attempt.submittedAt,
+        receiptFingerprint: attempt.receiptFingerprint,
+        status: attempt.status,
+        receiptToken,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to recover examination receipt.',
+      error: error.message,
+    });
+  }
+};
+
 module.exports = {
   getPublicInfo,
   verifyStart,
   saveAnswer,
+  submitExam,
+  recordTelemetry,
+  getReceipt,
+  recoverReceipt,
+  // Exported for testing
+  recoveryRateLimiter,
 };
 

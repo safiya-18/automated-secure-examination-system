@@ -54,6 +54,10 @@ const malpracticeLogSchema = new mongoose.Schema(
       default: Date.now,
       required: true,
     },
+    isDebounced: {
+      type: Boolean,
+      default: false,
+    },
   },
   {
     timestamps: true,
