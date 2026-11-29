@@ -6,6 +6,7 @@ const { csrfProtection } = require('./middleware/csrfMiddleware');
 const authRoutes = require('./routes/authRoutes');
 const adminRoutes = require('./routes/adminRoutes');
 const quizRoutes = require('./routes/quizRoutes');
+const examRoutes = require('./routes/examRoutes');
 
 const app = express();
 
@@ -35,6 +36,7 @@ app.get('/api/health', (req, res) => {
 app.use('/api/auth', authRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/faculty/quizzes', quizRoutes);
+app.use('/api/exams', examRoutes);
 
 // 404 Handler for undefined routes
 app.use((req, res, next) => {
