@@ -1,7 +1,7 @@
 import axios from 'axios';
 
 const api = axios.create({
-  baseURL: 'http://localhost:5000/api',
+  baseURL: (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_URL) || '/api',
   withCredentials: true,
   headers: {
     'Content-Type': 'application/json',
@@ -18,12 +18,26 @@ function getCookie(name) {
 
 // Attach CSRF token to state-changing requests
 api.interceptors.request.use((config) => {
-  const csrfToken = localStorage.getItem('csrfToken') || getCookie('xsrf-token');
+  const csrfToken = getCookie('xsrf-token') || localStorage.getItem('csrfToken');
   if (csrfToken && ['post', 'put', 'delete', 'patch'].includes(config.method?.toLowerCase())) {
     config.headers['x-xsrf-token'] = csrfToken;
   }
   return config;
 });
+
+// Clear stale client auth metadata if backend rejects session cookie
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    const status = error.response?.status;
+    const url = error.config?.url || '';
+    if (status === 401 && !url.startsWith('/exams/') && !url.includes('/auth/login')) {
+      localStorage.removeItem('ases_user');
+      localStorage.removeItem('csrfToken');
+    }
+    return Promise.reject(error);
+  }
+);
 
 // =============================================================================
 // MOCK DATA STORES FOR OFFLINE DEVELOPMENT / FALLBACK
@@ -206,39 +220,12 @@ function saveStoredMockQuestions(quizId, questions) {
 // AUTH SERVICE
 // =============================================================================
 export const authService = {
-  async login(email, password, role = 'faculty') {
-    try {
-      const res = await api.post('/auth/login', { email, password });
-      if (res.data.csrfToken) {
-        localStorage.setItem('csrfToken', res.data.csrfToken);
-      }
-      return res.data;
-    } catch (err) {
-      // In development only, if backend DB is offline, fall back to simulated profile
-      if (import.meta.env.DEV) {
-        const isNetworkError = !err.response || err.code === 'ERR_NETWORK' || err.response.status >= 500;
-        if (isNetworkError) {
-          console.warn('[DEV ONLY] Backend unreachable, using simulated development user.');
-          const mockUser = {
-            _id: role === 'admin' ? 'demo-admin-id' : 'demo-faculty-id',
-            name: role === 'admin' ? 'System Administrator' : 'Dr. Alistair Vance',
-            email: email || (role === 'admin' ? 'admin@college.edu' : 'faculty@college.edu'),
-            role: role,
-            accountStatus: 'active',
-            isPasswordTemporary: false,
-          };
-          const mockCsrf = 'mock-csrf-token-' + Date.now();
-          localStorage.setItem('csrfToken', mockCsrf);
-          return {
-            success: true,
-            message: 'Logged in (Development Fallback Mode)',
-            csrfToken: mockCsrf,
-            user: mockUser,
-          };
-        }
-      }
-      throw err;
+  async login(email, password) {
+    const res = await api.post('/auth/login', { email, password });
+    if (res.data.csrfToken) {
+      localStorage.setItem('csrfToken', res.data.csrfToken);
     }
+    return res.data;
   },
 
   async logout() {
@@ -256,11 +243,16 @@ export const authService = {
     try {
       const res = await api.get('/auth/me');
       return res.data.user;
-    } catch (err) {
-      const savedUser = localStorage.getItem('ases_user');
-      if (savedUser) return JSON.parse(savedUser);
+    } catch {
+      localStorage.removeItem('ases_user');
+      localStorage.removeItem('csrfToken');
       return null;
     }
+  },
+
+  async changePassword(currentPassword, newPassword) {
+    const res = await api.post('/auth/change-password', { currentPassword, newPassword });
+    return res.data;
   },
 };
 
@@ -381,283 +373,240 @@ export const adminService = {
 // =============================================================================
 export const quizService = {
   async getQuizzes(params = {}) {
-    try {
-      const res = await api.get('/faculty/quizzes', { params });
-      return res.data;
-    } catch (err) {
-      console.warn('Backend fetch failed, using local mock store:', err.message);
-      const quizzes = getStoredMockQuizzes();
-      return {
-        success: true,
-        data: quizzes,
-        pagination: {
-          total: quizzes.length,
-          page: 1,
-          limit: 50,
-          totalPages: 1,
-        },
-      };
-    }
+    const res = await api.get('/faculty/quizzes', { params });
+    return { ...res.data, data: res.data.data ?? res.data.quizzes ?? [] };
   },
 
   async getQuiz(id) {
-    try {
-      const res = await api.get(`/faculty/quizzes/${id}`);
-      return res.data;
-    } catch (err) {
-      const quizzes = getStoredMockQuizzes();
-      const match = quizzes.find((q) => q._id === id);
-      if (match) return { success: true, data: match };
-      throw err;
-    }
+    const res = await api.get(`/faculty/quizzes/${id}`);
+    return { ...res.data, data: res.data.data ?? res.data.quiz };
   },
 
   async createQuiz(data) {
-    try {
-      const res = await api.post('/faculty/quizzes', data);
-      return res.data;
-    } catch (err) {
-      console.warn('Backend create failed, saving to local store:', err.message);
-      const quizzes = getStoredMockQuizzes();
-      const newQuiz = {
-        _id: 'mock-quiz-' + Date.now(),
-        ...data,
-        status: 'draft',
-        totalMarks: 0,
-        questionCount: 0,
-        attemptCount: 0,
-        createdAt: new Date().toISOString(),
-      };
-      const updated = [newQuiz, ...quizzes];
-      saveStoredMockQuizzes(updated);
-      return { success: true, data: newQuiz };
-    }
+    const res = await api.post('/faculty/quizzes', data);
+    return { ...res.data, data: res.data.data ?? res.data.quiz };
   },
 
   async updateQuiz(id, data) {
-    try {
-      const res = await api.put(`/faculty/quizzes/${id}`, data);
-      return res.data;
-    } catch (err) {
-      console.warn('Backend quiz update failed, updating local store:', err.message);
-      const quizzes = getStoredMockQuizzes();
-      const updated = quizzes.map((q) => (q._id === id ? { ...q, ...data } : q));
-      saveStoredMockQuizzes(updated);
-      return { success: true, data: updated.find((q) => q._id === id) };
-    }
+    const res = await api.put(`/faculty/quizzes/${id}`, data);
+    return { ...res.data, data: res.data.data ?? res.data.quiz };
   },
 
   async updateQuizStatus(id, status) {
-    try {
-      const res = await api.patch(`/faculty/quizzes/${id}/status`, { status });
-      return res.data;
-    } catch (err) {
-      console.warn('Backend status update failed, updating local store:', err.message);
-      const quizzes = getStoredMockQuizzes();
-      const updated = quizzes.map((q) => (q._id === id ? { ...q, status } : q));
-      saveStoredMockQuizzes(updated);
-      return { success: true, message: `Status updated to ${status}` };
-    }
+    const res = await api.patch(`/faculty/quizzes/${id}/status`, { status });
+    return res.data;
   },
 
   async deleteQuiz(id) {
-    try {
-      const res = await api.delete(`/faculty/quizzes/${id}`);
-      return res.data;
-    } catch (err) {
-      console.warn('Backend delete failed, removing from local store:', err.message);
-      const quizzes = getStoredMockQuizzes();
-      const filtered = quizzes.filter((q) => q._id !== id);
-      saveStoredMockQuizzes(filtered);
-      return { success: true, message: 'Quiz deleted successfully' };
-    }
+    const res = await api.delete(`/faculty/quizzes/${id}`);
+    return res.data;
   },
 
   // Questions APIs
   async getQuestions(quizId) {
-    try {
-      const res = await api.get(`/faculty/quizzes/${quizId}/questions`);
-      return res.data;
-    } catch (err) {
-      console.warn('Backend getQuestions failed, reading from mock store:', err.message);
-      const questions = getStoredMockQuestions(quizId);
-      return { success: true, count: questions.length, questions };
-    }
+    const res = await api.get(`/faculty/quizzes/${quizId}/questions`);
+    return res.data;
   },
 
   async createQuestion(quizId, questionData) {
-    try {
-      const res = await api.post(`/faculty/quizzes/${quizId}/questions`, questionData);
-      return res.data;
-    } catch (err) {
-      console.warn('Backend createQuestion failed, saving to mock store:', err.message);
-      const questions = getStoredMockQuestions(quizId);
-      const newQ = {
-        _id: 'q-' + Date.now(),
-        quizId,
-        ...questionData,
-      };
-      const updatedQuestions = [...questions, newQ];
-      saveStoredMockQuestions(quizId, updatedQuestions);
-
-      // Recalculate marks on quiz in mock store
-      const quizzes = getStoredMockQuizzes();
-      const totalMarks = updatedQuestions.reduce((sum, q) => sum + (q.marks || 1), 0);
-      const updatedQuizzes = quizzes.map((q) =>
-        q._id === quizId ? { ...q, questionCount: updatedQuestions.length, totalMarks } : q
-      );
-      saveStoredMockQuizzes(updatedQuizzes);
-
-      return { success: true, question: newQ };
-    }
+    const res = await api.post(`/faculty/quizzes/${quizId}/questions`, questionData);
+    return res.data;
   },
 
   async updateQuestion(quizId, questionId, questionData) {
-    try {
-      const res = await api.put(`/faculty/quizzes/${quizId}/questions/${questionId}`, questionData);
-      return res.data;
-    } catch (err) {
-      console.warn('Backend updateQuestion failed, updating mock store:', err.message);
-      const questions = getStoredMockQuestions(quizId);
-      const updatedQuestions = questions.map((q) => (q._id === questionId ? { ...q, ...questionData } : q));
-      saveStoredMockQuestions(quizId, updatedQuestions);
-      return { success: true, question: updatedQuestions.find((q) => q._id === questionId) };
-    }
+    const res = await api.put(`/faculty/quizzes/${quizId}/questions/${questionId}`, questionData);
+    return res.data;
   },
 
   async deleteQuestion(quizId, questionId) {
-    try {
-      const res = await api.delete(`/faculty/quizzes/${quizId}/questions/${questionId}`);
-      return res.data;
-    } catch (err) {
-      console.warn('Backend deleteQuestion failed, removing from mock store:', err.message);
-      const questions = getStoredMockQuestions(quizId);
-      const filtered = questions.filter((q) => q._id !== questionId);
-      saveStoredMockQuestions(quizId, filtered);
-      return { success: true, message: 'Question deleted successfully' };
-    }
+    const res = await api.delete(`/faculty/quizzes/${quizId}/questions/${questionId}`);
+    return res.data;
   },
 
   async bulkImportQuestions(quizId, payload) {
-    try {
-      const res = await api.post(`/faculty/quizzes/${quizId}/questions/bulk`, payload);
-      return res.data;
-    } catch (err) {
-      console.warn('Backend bulkImportQuestions failed, processing locally in mock store:', err.message);
-      const questions = getStoredMockQuestions(quizId);
-      const newItems = (payload.questions || []).map((q, i) => ({
-        _id: 'q-bulk-' + Date.now() + '-' + i,
-        quizId,
-        ...q,
-      }));
-      const updated = [...questions, ...newItems];
-      saveStoredMockQuestions(quizId, updated);
-      return {
-        success: true,
-        message: `Successfully imported ${newItems.length} questions`,
-        insertedCount: newItems.length,
-      };
-    }
+    const res = await api.post(`/faculty/quizzes/${quizId}/questions/bulk`, payload);
+    return res.data;
   },
 };
 
 // =============================================================================
-// SUBMISSION & RESULTS TELEMETRY SERVICE (Phase 6 Integration - Temporary Mock)
+// SUBMISSION & RESULTS TELEMETRY SERVICE (Phase 6 Live Backend Integration)
 // =============================================================================
-const MOCK_SUBMISSIONS = [
-  {
-    _id: 'sub-1',
-    quizId: 'mock-quiz-101',
-    quizTitle: 'CS301: Advanced Distributed Systems Midterm',
-    studentName: 'Maya Lin',
-    usn: '1MS21CS042',
-    obtainedMarks: 46,
-    totalMarksPossible: 50,
-    percentage: 92,
-    status: 'submitted',
-    submittedAt: '2026-11-05T11:42:00Z',
-    durationTakenMinutes: 44,
-    // Note: Tab switch is an unverified focus telemetry event, NOT proof of cheating.
-    focusEvents: {
-      tabSwitches: 0,
-      windowBlurs: 0,
-      fullscreenExits: 0,
-    },
-    flagReviewStatus: 'clean',
-  },
-  {
-    _id: 'sub-2',
-    quizId: 'mock-quiz-101',
-    quizTitle: 'CS301: Advanced Distributed Systems Midterm',
-    studentName: 'Kaelen Thorne',
-    usn: '1MS21CS088',
-    obtainedMarks: 38,
-    totalMarksPossible: 50,
-    percentage: 76,
-    status: 'submitted',
-    submittedAt: '2026-11-05T12:05:00Z',
-    durationTakenMinutes: 52,
-    focusEvents: {
-      tabSwitches: 2,
-      windowBlurs: 3,
-      fullscreenExits: 1,
-    },
-    flagReviewStatus: 'under_review',
-  },
-  {
-    _id: 'sub-3',
-    quizId: 'mock-quiz-101',
-    quizTitle: 'CS301: Advanced Distributed Systems Midterm',
-    studentName: 'Priya Sharma',
-    usn: '1MS21CS112',
-    obtainedMarks: 48,
-    totalMarksPossible: 50,
-    percentage: 96,
-    status: 'submitted',
-    submittedAt: '2026-11-05T11:50:00Z',
-    durationTakenMinutes: 41,
-    focusEvents: {
-      tabSwitches: 0,
-      windowBlurs: 0,
-      fullscreenExits: 0,
-    },
-    flagReviewStatus: 'clean',
-  },
-  {
-    _id: 'sub-4',
-    quizId: 'mock-quiz-101',
-    quizTitle: 'CS301: Advanced Distributed Systems Midterm',
-    studentName: 'Devin Zhao',
-    usn: '1MS21CS031',
-    obtainedMarks: 30,
-    totalMarksPossible: 50,
-    percentage: 60,
-    status: 'auto_submitted',
-    submittedAt: '2026-11-05T12:15:00Z',
-    durationTakenMinutes: 60,
-    focusEvents: {
-      tabSwitches: 1,
-      windowBlurs: 1,
-      fullscreenExits: 0,
-    },
-    flagReviewStatus: 'clean',
-  },
-];
-
 export const resultsService = {
-  // Marked as temporary mock data pending Phase 6 Attempt backend endpoints
-  isMockData: true,
+  async getQuizResults(quizId, params = {}) {
+    if (!quizId) {
+      throw new Error('Quiz ID is required to fetch assessment results.');
+    }
+    const res = await api.get(`/faculty/quizzes/${quizId}/results`, { params });
+    return res.data;
+  },
 
-  async getQuizSubmissions(quizId) {
-    // When backend /api/faculty/quizzes/:id/attempts or /api/results exists, connect here:
-    // try { return (await api.get(`/faculty/quizzes/${quizId}/results`)).data; } catch ...
-    console.info('[TEMPORARY_MOCK_DATA] Fetching student submissions for quiz:', quizId);
-    const filtered = quizId ? MOCK_SUBMISSIONS.filter((s) => s.quizId === quizId) : MOCK_SUBMISSIONS;
-    return {
-      success: true,
-      isMock: true,
-      data: filtered,
-    };
+  async getAttemptDetails(quizId, attemptId) {
+    if (!quizId || !attemptId) {
+      throw new Error('Quiz ID and Attempt ID are required to fetch attempt details.');
+    }
+    const res = await api.get(`/faculty/quizzes/${quizId}/attempts/${attemptId}`);
+    return res.data;
+  },
+
+  async releaseQuizResults(quizId) {
+    if (!quizId) {
+      throw new Error('Quiz ID is required to release results.');
+    }
+    const res = await api.patch(`/faculty/quizzes/${quizId}/results/release`);
+    return res.data;
+  },
+};
+
+// =============================================================================
+// SECURE EXAM SERVICE (Phase 7 - Student Examination Engine Integration)
+// =============================================================================
+
+/**
+ * Strips authorization headers from Axios error configurations before bubbling.
+ * Guarantees session tokens and receipt tokens are never leaked into logs,
+ * console traces, or error payloads.
+ */
+function sanitizeError(err) {
+  if (err && err.config && err.config.headers) {
+    if (err.config.headers.Authorization) {
+      err.config.headers.Authorization = '[REDACTED]';
+    }
+    if (err.config.headers.authorization) {
+      err.config.headers.authorization = '[REDACTED]';
+    }
+  }
+  return err;
+}
+
+export const examService = {
+  /**
+   * 1. GET /api/exams/:quizId/public-info
+   * Returns public quiz metadata. No authentication required.
+   */
+  async getPublicExamInfo(quizId) {
+    try {
+      const res = await api.get(`/exams/${quizId}/public-info`);
+      return res.data;
+    } catch (err) {
+      throw sanitizeError(err);
+    }
+  },
+
+  /**
+   * 2. POST /api/exams/:quizId/verify-start
+   * Inline student identity verification and attempt creation / resumption.
+   */
+  async verifyAndStartExam(quizId, { usn, studentName }) {
+    try {
+      const res = await api.post(`/exams/${quizId}/verify-start`, {
+        usn,
+        studentName,
+      });
+      return res.data;
+    } catch (err) {
+      throw sanitizeError(err);
+    }
+  },
+
+  /**
+   * 3. PATCH /api/exams/attempts/:attemptId/answers
+   * Real-time answer auto-saving with server-side timer enforcement.
+   * Authenticated via ephemeral exam session token.
+   */
+  async saveAnswer(attemptId, { questionId, selectedOptionId }, sessionToken) {
+    if (!sessionToken || typeof sessionToken !== 'string' || !sessionToken.trim()) {
+      throw new Error('Exam session token is required to save answers.');
+    }
+    try {
+      const res = await api.patch(
+        `/exams/attempts/${attemptId}/answers`,
+        { questionId, selectedOptionId: selectedOptionId ?? null },
+        { headers: { Authorization: `Bearer ${sessionToken.trim()}` } }
+      );
+      return res.data;
+    } catch (err) {
+      throw sanitizeError(err);
+    }
+  },
+
+  /**
+   * 4. POST /api/exams/attempts/:attemptId/telemetry
+   * Malpractice focus event tracking with server-side deduplication.
+   * Authenticated via ephemeral exam session token.
+   */
+  async recordTelemetry(attemptId, { eventType, eventDescription }, sessionToken) {
+    if (!sessionToken || typeof sessionToken !== 'string' || !sessionToken.trim()) {
+      throw new Error('Exam session token is required to record telemetry.');
+    }
+    try {
+      const res = await api.post(
+        `/exams/attempts/${attemptId}/telemetry`,
+        { eventType, eventDescription },
+        { headers: { Authorization: `Bearer ${sessionToken.trim()}` } }
+      );
+      return res.data;
+    } catch (err) {
+      throw sanitizeError(err);
+    }
+  },
+
+  /**
+   * 5. POST /api/exams/attempts/:attemptId/submit
+   * Examination submission and atomic evaluation.
+   * Supports 60-second transmission grace and HTTP 202 finalization polling.
+   * Authenticated via ephemeral exam session token.
+   */
+  async submitExam(attemptId, sessionToken) {
+    if (!sessionToken || typeof sessionToken !== 'string' || !sessionToken.trim()) {
+      throw new Error('Exam session token is required to submit examination.');
+    }
+    try {
+      const res = await api.post(
+        `/exams/attempts/${attemptId}/submit`,
+        {},
+        { headers: { Authorization: `Bearer ${sessionToken.trim()}` } }
+      );
+      return res.data;
+    } catch (err) {
+      throw sanitizeError(err);
+    }
+  },
+
+  /**
+   * 6. GET /api/exams/attempts/:attemptId/receipt
+   * Authenticated receipt retrieval via receipt token or active session token.
+   * Score is only populated when faculty has officially released results.
+   */
+  async getReceipt(attemptId, token) {
+    if (!token || typeof token !== 'string' || !token.trim()) {
+      throw new Error('Receipt or session token is required to retrieve receipt.');
+    }
+    try {
+      const res = await api.get(`/exams/attempts/${attemptId}/receipt`, {
+        headers: { Authorization: `Bearer ${token.trim()}` },
+      });
+      return res.data;
+    } catch (err) {
+      throw sanitizeError(err);
+    }
+  },
+
+  /**
+   * 7. POST /api/exams/attempts/:attemptId/receipt
+   * Zero-token long-term receipt recovery via USN + Name + Email triad.
+   */
+  async recoverReceipt(attemptId, { usn, studentName, email }) {
+    try {
+      const res = await api.post(`/exams/attempts/${attemptId}/receipt`, {
+        usn,
+        studentName,
+        email,
+      });
+      return res.data;
+    } catch (err) {
+      throw sanitizeError(err);
+    }
   },
 };
 

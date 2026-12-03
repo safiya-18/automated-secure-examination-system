@@ -26,7 +26,7 @@ app.use(csrfProtection);
 app.get('/api/health', (req, res) => {
   res.status(200).json({
     success: true,
-    message: 'Automated Secure Examination System API is running smoothly',
+    message: 'QUIX API is running smoothly',
     timestamp: new Date().toISOString(),
     environment: process.env.NODE_ENV || 'development'
   });

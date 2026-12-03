@@ -2,17 +2,26 @@ import React, { useState } from 'react';
 import { X, Sparkles, Check, AlertCircle } from 'lucide-react';
 import { quizService } from '../services/api';
 
+function toLocalDateTimeInput(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 export default function CreateQuizModal({ isOpen, onClose, onCreated }) {
-  const [formData, setFormData] = useState({
-    title: '',
-    description: '',
-    duration: 60,
-    questionsPerStudent: 10,
-    randomizeQuestions: true,
-    randomizeOptions: true,
-    allowRetake: false,
-    startTime: '',
-    endTime: '',
+  const [formData, setFormData] = useState(() => {
+    const now = new Date();
+    const nextWeek = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+    return {
+      title: '',
+      description: '',
+      duration: 60,
+      questionsPerStudent: 10,
+      randomizeQuestions: true,
+      randomizeOptions: true,
+      allowRetake: false,
+      startTime: toLocalDateTimeInput(now),
+      endTime: toLocalDateTimeInput(nextWeek),
+    };
   });
 
   const [loading, setLoading] = useState(false);
@@ -34,6 +43,16 @@ export default function CreateQuizModal({ isOpen, onClose, onCreated }) {
       setError('Quiz title is required.');
       return;
     }
+    if (!formData.startTime || !formData.endTime) {
+      setError('Availability start time and end time are required.');
+      return;
+    }
+    const startDate = new Date(formData.startTime);
+    const endDate = new Date(formData.endTime);
+    if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime()) || endDate <= startDate) {
+      setError('Availability end time must be later than start time.');
+      return;
+    }
 
     setLoading(true);
     setError('');
@@ -47,10 +66,9 @@ export default function CreateQuizModal({ isOpen, onClose, onCreated }) {
         randomizeQuestions: Boolean(formData.randomizeQuestions),
         randomizeOptions: Boolean(formData.randomizeOptions),
         allowRetake: Boolean(formData.allowRetake),
+        startTime: startDate.toISOString(),
+        endTime: endDate.toISOString(),
       };
-
-      if (formData.startTime) payload.startTime = new Date(formData.startTime).toISOString();
-      if (formData.endTime) payload.endTime = new Date(formData.endTime).toISOString();
 
       const res = await quizService.createQuiz(payload);
       onCreated(res.data);
@@ -200,6 +218,36 @@ export default function CreateQuizModal({ isOpen, onClose, onCreated }) {
               <span style={{ fontSize: '0.72rem', color: 'var(--muted-text)', marginTop: '4px', display: 'block' }}>
                 Enter 0 to assign all questions, or set a subset quota.
               </span>
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
+            <div>
+              <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 700, textTransform: 'uppercase', marginBottom: '6px' }}>
+                Availability Start *
+              </label>
+              <input
+                type="datetime-local"
+                name="startTime"
+                required
+                value={formData.startTime}
+                onChange={handleChange}
+                className="input-neo"
+              />
+            </div>
+
+            <div>
+              <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 700, textTransform: 'uppercase', marginBottom: '6px' }}>
+                Availability End *
+              </label>
+              <input
+                type="datetime-local"
+                name="endTime"
+                required
+                value={formData.endTime}
+                onChange={handleChange}
+                className="input-neo"
+              />
             </div>
           </div>
 

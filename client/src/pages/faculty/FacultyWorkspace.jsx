@@ -195,7 +195,7 @@ export default function FacultyWorkspace() {
         }}>
           <div style={{ maxWidth: '640px' }}>
             <div className="badge-pill badge-yellow" style={{ marginBottom: '10px' }}>
-              AUTOMATED SECURE SYSTEM
+              QUIX • SMART EXAMS. SECURE ASSESSMENTS.
             </div>
             <h2 className="text-editorial-md" style={{ fontSize: '1.7rem', color: 'var(--dark-text)', marginBottom: '8px' }}>
               Zero-Leakage Assessment Engine
@@ -548,15 +548,17 @@ export default function FacultyWorkspace() {
 
                       {/* Right: Questions & Delete */}
                       <div style={{ display: 'flex', gap: '8px' }}>
-                        <a
-                          href={`/attend/${quiz._id}`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="btn-neo btn-white"
-                          style={{ padding: '6px 14px', fontSize: '0.8rem' }}
-                        >
-                          <ExternalLink size={14} /> Student View
-                        </a>
+                        {/^[a-f0-9]{24}$/i.test(String(quiz._id || '').trim()) && (
+                          <a
+                            href={`/attend/${String(quiz._id).trim()}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="btn-neo btn-white"
+                            style={{ padding: '6px 14px', fontSize: '0.8rem' }}
+                          >
+                            <ExternalLink size={14} /> Student View
+                          </a>
+                        )}
 
                         {(isDraft || quiz.attemptCount === 0) && (
                           <button

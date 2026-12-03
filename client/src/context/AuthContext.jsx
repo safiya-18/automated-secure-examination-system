@@ -45,6 +45,15 @@ export function AuthProvider({ children }) {
     setUser(null);
   };
 
+  const refreshUser = async () => {
+    const currentUser = await authService.getMe();
+    setUser(currentUser);
+    if (currentUser) {
+      localStorage.setItem('ases_user', JSON.stringify(currentUser));
+    }
+    return currentUser;
+  };
+
   const quickDemoLogin = async (role = 'faculty') => {
     const email = role === 'admin' ? 'admin@college.edu' : 'faculty@college.edu';
     const password = role === 'admin' ? 'AdminInitialPassword123!' : 'FacultySecret123!';
@@ -52,7 +61,7 @@ export function AuthProvider({ children }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, logout, quickDemoLogin }}>
+    <AuthContext.Provider value={{ user, loading, login, logout, refreshUser, quickDemoLogin }}>
       {children}
     </AuthContext.Provider>
   );

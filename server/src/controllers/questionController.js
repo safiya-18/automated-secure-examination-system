@@ -221,6 +221,7 @@ const createQuestion = async (req, res) => {
       questionCount: recalculation.questionCount,
     });
   } catch (error) {
+    console.error('[questionController.createQuestion] Error:', error.name, error.message);
     return res.status(500).json({
       success: false,
       message: 'Failed to create question',

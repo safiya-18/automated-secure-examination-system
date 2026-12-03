@@ -5,11 +5,13 @@ import Login from './pages/auth/Login';
 import FacultyWorkspace from './pages/faculty/FacultyWorkspace';
 import QuizEditor from './pages/faculty/QuizEditor';
 import QuizResults from './pages/faculty/QuizResults';
+import QuestionBank from './pages/faculty/QuestionBank';
+import FacultySettings from './pages/faculty/FacultySettings';
 import AdminManagement from './pages/admin/AdminManagement';
 import StudentAttend from './pages/student/StudentAttend';
 
 // Role-Based Route Guard
-function ProtectedRoute({ children, allowedRoles }) {
+function ProtectedRoute({ children, allowedRoles, allowTemporaryPassword = false }) {
   const { user, loading } = useAuth();
 
   if (loading) {
@@ -25,7 +27,7 @@ function ProtectedRoute({ children, allowedRoles }) {
         fontSize: '1.2rem',
         color: 'var(--dark-text)'
       }}>
-        Initializing ASES Security Cluster...
+        Initializing QUIX Security Engine...
       </div>
     );
   }
@@ -37,6 +39,10 @@ function ProtectedRoute({ children, allowedRoles }) {
   if (allowedRoles && !allowedRoles.includes(user.role)) {
     // If admin lands on faculty route or vice-versa, redirect sensibly
     return <Navigate to={user.role === 'admin' ? '/admin' : '/faculty'} replace />;
+  }
+
+  if (!allowTemporaryPassword && user.role === 'faculty' && user.isPasswordTemporary) {
+    return <Navigate to="/faculty/settings" replace />;
   }
 
   return children;
@@ -106,9 +112,22 @@ export default function App() {
             }
           />
 
-          {/* Fallback Aliases */}
-          <Route path="/faculty/questions" element={<Navigate to="/faculty/quizzes" replace />} />
-          <Route path="/faculty/settings" element={<Navigate to="/faculty" replace />} />
+          <Route
+            path="/faculty/questions"
+            element={
+              <ProtectedRoute allowedRoles={['faculty', 'admin']}>
+                <QuestionBank />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/faculty/settings"
+            element={
+              <ProtectedRoute allowedRoles={['faculty', 'admin']} allowTemporaryPassword>
+                <FacultySettings />
+              </ProtectedRoute>
+            }
+          />
 
           {/* Default Fallback */}
           <Route path="/" element={<Navigate to="/login" replace />} />

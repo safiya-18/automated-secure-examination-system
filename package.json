@@ -1,0 +1,9 @@
+{
+  "name": "quix",
+  "version": "1.0.0",
+  "private": true,
+  "description": "QUIX — Smart Exams. Secure Assessments. (MERN)",
+  "devDependencies": {
+    "concurrently": "^10.0.7"
+  }
+}

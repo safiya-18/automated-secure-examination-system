@@ -1,17 +1,32 @@
-import React, { useState } from 'react';
-import { X, Copy, Check, QrCode, ExternalLink, ShieldAlert } from 'lucide-react';
+import React, { useState, useRef } from 'react';
+import { X, Copy, Check, QrCode, ExternalLink, ShieldAlert, Download } from 'lucide-react';
+import { QRCodeCanvas } from 'qrcode.react';
 
 export default function ShareQuizModal({ quiz, onClose }) {
   const [copied, setCopied] = useState(false);
+  const qrContainerRef = useRef(null);
 
   if (!quiz) return null;
 
-  const examUrl = `${window.location.origin}/attend/${quiz._id}`;
+  const rawId = typeof quiz._id === 'string' ? quiz._id.trim() : '';
+  const isValidMongoId = /^[a-f0-9]{24}$/i.test(rawId);
+  const examUrl = isValidMongoId ? `${window.location.origin}/attend/${rawId}` : '';
 
   const handleCopy = () => {
+    if (!examUrl) return;
     navigator.clipboard.writeText(examUrl);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
+  };
+
+  const handleDownloadQr = () => {
+    const canvas = qrContainerRef.current?.querySelector('canvas');
+    if (!canvas) return;
+    const dataUrl = canvas.toDataURL('image/png');
+    const link = document.createElement('a');
+    link.href = dataUrl;
+    link.download = `quix-exam-${rawId}.png`;
+    link.click();
   };
 
   return (
@@ -29,8 +44,10 @@ export default function ShareQuizModal({ quiz, onClose }) {
       <div className="card-neo" style={{
         backgroundColor: '#FFFFFF',
         width: '100%',
-        maxWidth: '520px',
-        padding: '32px',
+        maxWidth: '500px',
+        maxHeight: '90vh',
+        overflowY: 'auto',
+        padding: '24px',
         position: 'relative',
         animation: 'popIn 0.2s cubic-bezier(0.16, 1, 0.3, 1)'
       }}>
@@ -57,14 +74,14 @@ export default function ShareQuizModal({ quiz, onClose }) {
         </button>
 
         {/* Modal Header */}
-        <div style={{ marginBottom: '24px' }}>
-          <div className="badge-pill badge-yellow" style={{ marginBottom: '10px' }}>
+        <div style={{ marginBottom: '14px', paddingRight: '40px' }}>
+          <div className="badge-pill badge-yellow" style={{ marginBottom: '6px' }}>
             STUDENT ACCESS DISPATCH
           </div>
-          <h3 className="text-editorial-md" style={{ fontSize: '1.5rem', marginBottom: '6px' }}>
+          <h3 className="text-editorial-md" style={{ fontSize: '1.35rem', marginBottom: '4px' }}>
             Share Examination Access
           </h3>
-          <p style={{ fontSize: '0.88rem', color: 'var(--muted-text)' }}>
+          <p style={{ fontSize: '0.84rem', color: 'var(--muted-text)', margin: 0 }}>
             Distribute this direct link or display the QR code for students in your lecture hall.
           </p>
         </div>
@@ -74,8 +91,8 @@ export default function ShareQuizModal({ quiz, onClose }) {
           backgroundColor: 'var(--bg-cream)',
           border: '2px solid var(--border-dark)',
           borderRadius: '14px',
-          padding: '14px',
-          marginBottom: '20px'
+          padding: '10px 14px',
+          marginBottom: '14px'
         }}>
           <div style={{ fontWeight: 700, fontSize: '0.95rem', color: 'var(--dark-text)' }}>
             {quiz.title}
@@ -87,7 +104,7 @@ export default function ShareQuizModal({ quiz, onClose }) {
           </div>
         </div>
 
-        {/* QR Code Visual (Generated cleanly via SVG pattern) */}
+        {/* QR Code Visual (Scannable QR via qrcode.react) */}
         <div style={{
           display: 'flex',
           flexDirection: 'column',
@@ -96,58 +113,95 @@ export default function ShareQuizModal({ quiz, onClose }) {
           backgroundColor: '#FFFFFF',
           border: '2px dashed var(--border-dark)',
           borderRadius: '16px',
-          padding: '24px',
-          marginBottom: '20px'
+          padding: '16px',
+          marginBottom: '14px'
         }}>
-          {/* Simulated High-Res QR Matrix */}
-          <div style={{
-            width: '140px',
-            height: '140px',
-            backgroundColor: 'var(--border-dark)',
-            borderRadius: '12px',
-            padding: '10px',
-            display: 'grid',
-            gridTemplateColumns: 'repeat(5, 1fr)',
-            gap: '4px'
-          }}>
-            {[...Array(25)].map((_, i) => (
+          {isValidMongoId ? (
+            <>
               <div
-                key={i}
+                ref={qrContainerRef}
+                data-testid="real-qr-code"
                 style={{
-                  backgroundColor: (i % 2 === 0 || i % 3 === 0 || i === 0 || i === 4 || i === 20 || i === 24) ? '#FFFFFF' : '#171717',
-                  borderRadius: '3px'
+                  padding: '8px',
+                  backgroundColor: '#FFFFFF',
+                  border: '2px solid var(--border-dark)',
+                  borderRadius: '12px',
+                  boxShadow: 'var(--shadow-neo-sm)',
+                  lineHeight: 0
                 }}
-              />
-            ))}
-          </div>
-          <div style={{ fontSize: '0.75rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--muted-text)', marginTop: '12px' }}>
-            SCAN FOR IMMEDIATE EXAM ACCESS
-          </div>
+              >
+                <QRCodeCanvas
+                  value={examUrl}
+                  size={148}
+                  level="M"
+                  includeMargin
+                  bgColor="#FFFFFF"
+                  fgColor="#171717"
+                />
+              </div>
+              <div style={{ fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--muted-text)', marginTop: '8px' }}>
+                SCAN FOR IMMEDIATE EXAM ACCESS
+              </div>
+              <button
+                type="button"
+                onClick={handleDownloadQr}
+                className="btn-neo btn-white"
+                style={{ marginTop: '8px', padding: '6px 12px', fontSize: '0.78rem' }}
+              >
+                <Download size={14} /> Download QR PNG
+              </button>
+            </>
+          ) : (
+            <div style={{ textAlign: 'center', color: 'var(--muted-text)', padding: '12px 0' }}>
+              <QrCode size={40} style={{ marginBottom: '8px', opacity: 0.45 }} />
+              <div style={{ fontSize: '0.82rem', fontWeight: 700 }}>
+                QR Code Unavailable
+              </div>
+              <div style={{ fontSize: '0.76rem', marginTop: '4px' }}>
+                Save and sync this quiz with the backend to generate a scannable QR code.
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Copy Link Input Bar */}
-        <div style={{ marginBottom: '20px' }}>
-          <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 700, textTransform: 'uppercase', marginBottom: '6px' }}>
-            Direct Exam URL
-          </label>
-          <div style={{ display: 'flex', gap: '8px' }}>
-            <input
-              type="text"
-              readOnly
-              value={examUrl}
-              className="input-neo"
-              style={{ fontSize: '0.85rem', backgroundColor: '#F8F8F8' }}
-            />
-            <button
-              onClick={handleCopy}
-              className={`btn-neo ${copied ? 'btn-yellow' : 'btn-cobalt'}`}
-              style={{ flexShrink: 0, padding: '10px 18px' }}
-            >
-              {copied ? <Check size={18} /> : <Copy size={18} />}
-              <span>{copied ? 'Copied!' : 'Copy'}</span>
-            </button>
+        {!isValidMongoId ? (
+          <div style={{
+            backgroundColor: '#FFF1F0',
+            border: '2px solid #FF4D4F',
+            borderRadius: '12px',
+            padding: '14px',
+            marginBottom: '20px',
+            color: '#CF1322',
+            fontSize: '0.85rem',
+            lineHeight: 1.45
+          }}>
+            <strong>Offline / Unsynced Quiz:</strong> This quiz does not have a valid server MongoDB ID (<code>{rawId || 'missing'}</code>). Please ensure you are signed in to the live backend and refresh your quizzes before sharing a student exam link.
           </div>
-        </div>
+        ) : (
+          <div style={{ marginBottom: '20px' }}>
+            <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 700, textTransform: 'uppercase', marginBottom: '6px' }}>
+              Direct Exam URL
+            </label>
+            <div style={{ display: 'flex', gap: '8px' }}>
+              <input
+                type="text"
+                readOnly
+                value={examUrl}
+                className="input-neo"
+                style={{ fontSize: '0.85rem', backgroundColor: '#F8F8F8' }}
+              />
+              <button
+                onClick={handleCopy}
+                className={`btn-neo ${copied ? 'btn-yellow' : 'btn-cobalt'}`}
+                style={{ flexShrink: 0, padding: '10px 18px' }}
+              >
+                {copied ? <Check size={18} /> : <Copy size={18} />}
+                <span>{copied ? 'Copied!' : 'Copy'}</span>
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Student Policy Notice */}
         <div style={{
@@ -169,15 +223,17 @@ export default function ShareQuizModal({ quiz, onClose }) {
 
         {/* Modal Actions */}
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '24px' }}>
-          <a
-            href={examUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="btn-neo btn-white"
-            style={{ fontSize: '0.88rem' }}
-          >
-            <ExternalLink size={16} /> Preview Student Attend Screen
-          </a>
+          {isValidMongoId && (
+            <a
+              href={examUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn-neo btn-white"
+              style={{ fontSize: '0.88rem' }}
+            >
+              <ExternalLink size={16} /> Preview Student Attend Screen
+            </a>
+          )}
           <button
             onClick={onClose}
             className="btn-neo btn-dark"

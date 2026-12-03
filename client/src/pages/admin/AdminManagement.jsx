@@ -198,7 +198,7 @@ export default function AdminManagement() {
           </div>
           <div>
             <div style={{ fontFamily: 'var(--font-display)', fontWeight: 800, fontSize: '1.3rem' }}>
-              ASES Administration
+              QUIX Administration
             </div>
             <div style={{ fontSize: '0.78rem', color: 'var(--muted-text)', fontWeight: 600 }}>
               Campus Academic User Registry & Access Control

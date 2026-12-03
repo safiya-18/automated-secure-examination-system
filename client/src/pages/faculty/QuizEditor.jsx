@@ -17,6 +17,7 @@ import {
   Shuffle
 } from 'lucide-react';
 import FacultySidebar from '../../components/FacultySidebar';
+import QBankImporter from '../../components/QBankImporter';
 import { quizService } from '../../services/api';
 
 export default function QuizEditor() {
@@ -53,6 +54,8 @@ export default function QuizEditor() {
   // Active question modal / form state for adding/editing
   const [isQuestionModalOpen, setIsQuestionModalOpen] = useState(false);
   const [editingQuestionId, setEditingQuestionId] = useState(null);
+  const [questionError, setQuestionError] = useState('');
+  const [savingQuestion, setSavingQuestion] = useState(false);
   const [questionForm, setQuestionForm] = useState({
     text: '',
     type: 'mcq',
@@ -65,10 +68,6 @@ export default function QuizEditor() {
     ],
     correctOptionId: 'opt_1',
   });
-
-  // Bulk import state
-  const [bulkText, setBulkText] = useState('');
-  const [bulkFormat, setBulkFormat] = useState('json'); // 'json' | 'csv'
 
   const showToast = (msg) => {
     setNotification(msg);
@@ -176,6 +175,7 @@ export default function QuizEditor() {
   // Open Question Modal
   const openNewQuestion = (type = 'mcq') => {
     setEditingQuestionId(null);
+    setQuestionError('');
     if (type === 'true_false') {
       setQuestionForm({
         text: '',
@@ -206,12 +206,19 @@ export default function QuizEditor() {
 
   const openEditQuestion = (q) => {
     setEditingQuestionId(q._id);
+    setQuestionError('');
+    const rawType = q.questionType || q.type || 'multiple-choice';
+    const uiType = rawType === 'true-false' || rawType === 'true_false' ? 'true_false' : 'mcq';
+    const normalizedOptions = (q.options || []).map((opt, idx) => ({
+      id: opt.optionId || opt.id || `opt_${idx + 1}`,
+      text: opt.text || '',
+    }));
     setQuestionForm({
-      text: q.text,
-      type: q.type || 'mcq',
+      text: q.questionText || q.text || '',
+      type: uiType,
       marks: q.marks || 1,
-      options: q.options || [],
-      correctOptionId: q.correctOptionId || q.options?.[0]?.id || 'opt_1',
+      options: normalizedOptions,
+      correctOptionId: q.correctOptionId || normalizedOptions[0]?.id || 'opt_1',
     });
     setIsQuestionModalOpen(true);
   };
@@ -219,23 +226,40 @@ export default function QuizEditor() {
   // Save Question (Create or Update)
   const handleSaveQuestion = async (e) => {
     e.preventDefault();
+    setQuestionError('');
+
     if (!questionForm.text.trim()) {
-      alert('Question text is required.');
+      setQuestionError('Question text is required.');
       return;
     }
-    // Validate all options have text
-    const emptyOpt = questionForm.options.some((o) => !o.text.trim());
-    if (emptyOpt) {
-      alert('All options must have non-empty text.');
+    if (!Number(questionForm.marks) || Number(questionForm.marks) < 0.5) {
+      setQuestionError('Marks must be at least 0.5.');
+      return;
+    }
+    const emptyOptIdx = questionForm.options.findIndex((o) => !o.text.trim());
+    if (emptyOptIdx !== -1) {
+      setQuestionError(`Option ${emptyOptIdx + 1} text cannot be empty.`);
       return;
     }
 
+    const backendPayload = {
+      questionText: questionForm.text.trim(),
+      questionType: questionForm.type === 'true_false' ? 'true-false' : 'multiple-choice',
+      marks: Number(questionForm.marks),
+      options: questionForm.options.map((o, idx) => ({
+        optionId: o.id || `opt_${idx + 1}`,
+        text: o.text.trim(),
+      })),
+      correctOptionId: questionForm.correctOptionId,
+    };
+
     try {
+      setSavingQuestion(true);
       if (editingQuestionId) {
-        await quizService.updateQuestion(quizId, editingQuestionId, questionForm);
+        await quizService.updateQuestion(quizId, editingQuestionId, backendPayload);
         showToast('Question updated successfully.');
       } else {
-        await quizService.createQuestion(quizId, questionForm);
+        await quizService.createQuestion(quizId, backendPayload);
         showToast('Question added to quiz bank.');
       }
       setIsQuestionModalOpen(false);
@@ -246,7 +270,19 @@ export default function QuizEditor() {
       const updatedQuiz = await quizService.getQuiz(quizId);
       if (updatedQuiz && updatedQuiz.data) setQuiz(updatedQuiz.data);
     } catch (err) {
-      alert(err.response?.data?.message || 'Failed to save question');
+      const data = err.response?.data;
+      if (Array.isArray(data?.errors) && data.errors.length > 0) {
+        const formatted = data.errors
+          .map((item) => (item.field ? `${item.field}: ${item.message}` : item.message))
+          .join(' | ');
+        setQuestionError(formatted);
+      } else if (data?.message && data?.error) {
+        setQuestionError(`${data.message}: ${data.error}`);
+      } else {
+        setQuestionError(data?.message || err.message || 'Failed to save question.');
+      }
+    } finally {
+      setSavingQuestion(false);
     }
   };
 
@@ -262,47 +298,12 @@ export default function QuizEditor() {
     }
   };
 
-  // Bulk Question Import Submit
-  const handleBulkImportSubmit = async (e) => {
-    e.preventDefault();
-    if (!bulkText.trim()) return;
-
-    try {
-      let payload = {};
-      if (bulkFormat === 'json') {
-        const parsed = JSON.parse(bulkText);
-        payload = { questions: Array.isArray(parsed) ? parsed : parsed.questions };
-      } else {
-        // Simple CSV parsing into question format
-        const lines = bulkText.split('\n').filter((l) => l.trim().length > 0);
-        const dataLines = lines[0].toLowerCase().includes('text') ? lines.slice(1) : lines;
-        const parsedQuestions = dataLines.map((line) => {
-          const parts = line.split(',').map((p) => p.trim());
-          return {
-            text: parts[0] || 'Untitled Question',
-            type: 'mcq',
-            options: [
-              { id: 'opt_1', text: parts[1] || 'Option A' },
-              { id: 'opt_2', text: parts[2] || 'Option B' },
-              { id: 'opt_3', text: parts[3] || 'Option C' },
-              { id: 'opt_4', text: parts[4] || 'Option D' },
-            ],
-            correctOptionId: parts[5] || 'opt_1',
-            marks: Number(parts[6]) || 1,
-          };
-        });
-        payload = { questions: parsedQuestions };
-      }
-
-      const res = await quizService.bulkImportQuestions(quizId, payload);
-      showToast(`Imported ${res.insertedCount || 'questions'} successfully!`);
-      setBulkText('');
-      setActiveTab('questions');
-      const qRes = await quizService.getQuestions(quizId);
-      if (qRes && qRes.questions) setQuestions(qRes.questions);
-    } catch (err) {
-      alert('Bulk import error: ' + (err.response?.data?.message || err.message));
-    }
+  // Bulk Question Import Success Handler
+  const handleBulkImportSuccess = async (res) => {
+    showToast(`Imported ${res?.insertedCount || 'questions'} successfully!`);
+    setActiveTab('questions');
+    const qRes = await quizService.getQuestions(quizId);
+    if (qRes && qRes.questions) setQuestions(qRes.questions);
   };
 
   // Total Marks calculate
@@ -672,7 +673,7 @@ export default function QuizEditor() {
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                         <span className="badge-pill badge-yellow" style={{ fontSize: '0.72rem' }}>
-                          Q{idx + 1} • {q.type === 'true_false' ? 'TRUE/FALSE' : 'MCQ'}
+                          Q{idx + 1} • {(q.questionType === 'true-false' || q.type === 'true_false') ? 'TRUE/FALSE' : 'MCQ'}
                         </span>
                         <span style={{ fontSize: '0.82rem', fontWeight: 800, color: 'var(--primary-cobalt)' }}>
                           {q.marks} Mark{q.marks > 1 ? 's' : ''}
@@ -706,16 +707,17 @@ export default function QuizEditor() {
                     </div>
 
                     <h4 style={{ fontSize: '1.05rem', fontWeight: 700, marginBottom: '14px', lineHeight: 1.4 }}>
-                      {q.text}
+                      {q.questionText || q.text}
                     </h4>
 
                     {/* Options list */}
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '8px' }}>
-                      {(q.options || []).map((opt) => {
-                        const isCorrect = q.correctOptionId === opt.id;
+                      {(q.options || []).map((opt, optIdx) => {
+                        const optKey = opt.optionId || opt.id || `opt_${optIdx + 1}`;
+                        const isCorrect = q.correctOptionId === optKey;
                         return (
                           <div
-                            key={opt.id}
+                            key={optKey}
                             style={{
                               display: 'flex',
                               alignItems: 'center',
@@ -742,7 +744,7 @@ export default function QuizEditor() {
                               fontWeight: 800,
                               flexShrink: 0
                             }}>
-                              {isCorrect ? '✓' : opt.id.replace('opt_', '')}
+                              {isCorrect ? '✓' : optKey.replace('opt_', '')}
                             </span>
                             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{opt.text}</span>
                           </div>
@@ -761,106 +763,13 @@ export default function QuizEditor() {
           <div className="card-neo" style={{ backgroundColor: '#FFFFFF', padding: '36px', maxWidth: '840px' }}>
             <div className="badge-pill badge-lavender" style={{ marginBottom: '10px' }}>BATCH ACCELERATION</div>
             <h2 className="text-editorial-md" style={{ fontSize: '1.5rem', marginBottom: '8px' }}>
-              Import Questions via CSV or JSON
+              Import QBank File (CSV, JSON, or PDF)
             </h2>
             <p style={{ fontSize: '0.85rem', color: 'var(--muted-text)', marginBottom: '20px' }}>
-              Directly upload or paste structured questions to populate the quiz bank in one batch.
+              Upload a .csv, .json, or .pdf question bank file, download a template, or paste structured questions below.
             </p>
 
-            <div style={{ display: 'flex', gap: '10px', marginBottom: '16px' }}>
-              <button
-                type="button"
-                onClick={() => setBulkFormat('json')}
-                style={{
-                  padding: '6px 14px',
-                  borderRadius: 'var(--radius-pill)',
-                  fontWeight: 700,
-                  fontSize: '0.82rem',
-                  border: '1.5px solid var(--border-dark)',
-                  backgroundColor: bulkFormat === 'json' ? 'var(--border-dark)' : 'var(--bg-cream)',
-                  color: bulkFormat === 'json' ? '#FFFFFF' : 'var(--dark-text)',
-                  cursor: 'pointer'
-                }}
-              >
-                JSON Array Format
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setBulkFormat('csv')}
-                style={{
-                  padding: '6px 14px',
-                  borderRadius: 'var(--radius-pill)',
-                  fontWeight: 700,
-                  fontSize: '0.82rem',
-                  border: '1.5px solid var(--border-dark)',
-                  backgroundColor: bulkFormat === 'csv' ? 'var(--border-dark)' : 'var(--bg-cream)',
-                  color: bulkFormat === 'csv' ? '#FFFFFF' : 'var(--dark-text)',
-                  cursor: 'pointer'
-                }}
-              >
-                CSV Text Format
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  if (bulkFormat === 'json') {
-                    setBulkText(JSON.stringify([
-                      {
-                        text: "Which consensus algorithm uses a randomized election timeout to elect leaders?",
-                        type: "mcq",
-                        marks: 2,
-                        options: [
-                          { id: "opt_1", text: "Paxos" },
-                          { id: "opt_2", text: "Raft" },
-                          { id: "opt_3", text: "Zab" },
-                          { id: "opt_4", text: "Chandy-Lamport" }
-                        ],
-                        correctOptionId: "opt_2"
-                      },
-                      {
-                        text: "True or False: Byzantine nodes can forge cryptographic digital signatures at will.",
-                        type: "true_false",
-                        marks: 2,
-                        options: [
-                          { id: "opt_1", text: "True" },
-                          { id: "opt_2", text: "False" }
-                        ],
-                        correctOptionId: "opt_2"
-                      }
-                    ], null, 2));
-                  } else {
-                    setBulkText(
-`text,optionA,optionB,optionC,optionD,correctOptionId,marks
-Which algorithm uses term numbers to detect obsolete leaders?,Paxos,Raft,Two-Phase Commit,Gossip,opt_2,2
-What guarantees linearizability in modern distributed datastores?,Eventual replication,Raft state machine,Vector clocks,Async queues,opt_2,2`
-                    );
-                  }
-                }}
-                style={{ marginLeft: 'auto', background: 'none', border: 'none', color: 'var(--primary-cobalt)', fontWeight: 700, fontSize: '0.8rem', textDecoration: 'underline', cursor: 'pointer' }}
-              >
-                Insert Sample Template
-              </button>
-            </div>
-
-            <form onSubmit={handleBulkImportSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-              <textarea
-                rows={10}
-                required
-                placeholder={bulkFormat === 'json' ? '[ { "text": "...", "options": [...] } ]' : 'text,optionA,optionB,optionC,optionD,correctOptionId,marks'}
-                value={bulkText}
-                onChange={(e) => setBulkText(e.target.value)}
-                className="input-neo"
-                style={{ fontFamily: 'monospace', fontSize: '0.85rem' }}
-              />
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
-                <button type="submit" className="btn-neo btn-cobalt" style={{ padding: '12px 24px' }}>
-                  <Upload size={16} /> Import Question Batch
-                </button>
-              </div>
-            </form>
+            <QBankImporter quizId={quizId} onSuccess={handleBulkImportSuccess} />
           </div>
         )}
 
@@ -894,6 +803,25 @@ What guarantees linearizability in modern distributed datastores?,Eventual repli
             <h3 className="text-editorial-md" style={{ fontSize: '1.5rem', marginBottom: '18px' }}>
               {editingQuestionId ? 'Modify Question' : 'Add Question to Bank'}
             </h3>
+
+            {questionError && (
+              <div style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '10px',
+                padding: '12px 14px',
+                backgroundColor: '#FFEBEB',
+                border: '2px solid #FF5252',
+                borderRadius: '12px',
+                color: '#D32F2F',
+                fontSize: '0.85rem',
+                fontWeight: 600,
+                marginBottom: '16px'
+              }}>
+                <AlertCircle size={18} style={{ flexShrink: 0 }} />
+                <span>{questionError}</span>
+              </div>
+            )}
 
             <form onSubmit={handleSaveQuestion} style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
               <div>
@@ -956,10 +884,11 @@ What guarantees linearizability in modern distributed datastores?,Eventual repli
                   </label>
                   <input
                     type="number"
-                    min="1"
+                    min="0.5"
+                    step="0.5"
                     required
                     value={questionForm.marks}
-                    onChange={(e) => setQuestionForm({ ...questionForm, marks: Number(e.target.value) || 1 })}
+                    onChange={(e) => setQuestionForm({ ...questionForm, marks: Number(e.target.value) || 0.5 })}
                     className="input-neo"
                   />
                 </div>
@@ -1046,9 +975,10 @@ What guarantees linearizability in modern distributed datastores?,Eventual repli
                 </button>
                 <button
                   type="submit"
+                  disabled={savingQuestion}
                   className="btn-neo btn-cobalt"
                 >
-                  Save Question
+                  {savingQuestion ? 'Saving...' : 'Save Question'}
                 </button>
               </div>
             </form>

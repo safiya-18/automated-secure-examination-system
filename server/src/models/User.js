@@ -12,7 +12,6 @@ const userSchema = new mongoose.Schema(
     email: {
       type: String,
       required: [true, 'Email is required'],
-      unique: true,
       lowercase: true,
       trim: true,
       match: [
@@ -38,9 +37,6 @@ const userSchema = new mongoose.Schema(
       type: String,
       trim: true,
       uppercase: true,
-      // sparse: true ensures unique index applies only to documents where USN is present
-      sparse: true,
-      unique: true,
       // Conditional required: strictly mandatory if role is 'student'
       required: [
         function () {

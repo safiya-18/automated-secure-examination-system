@@ -60,9 +60,14 @@ const login = async (req, res) => {
       user: user.toJSON(),
     });
   } catch (error) {
-    return res.status(500).json({
+    const isDbUnavailable =
+      error.name === 'MongooseServerSelectionError' ||
+      (typeof error.message === 'string' && error.message.includes('buffering timed out'));
+    return res.status(isDbUnavailable ? 503 : 500).json({
       success: false,
-      message: 'Login error',
+      message: isDbUnavailable
+        ? 'Database connection unavailable. Please verify MongoDB and restart the server.'
+        : 'Login error',
       error: error.message,
     });
   }

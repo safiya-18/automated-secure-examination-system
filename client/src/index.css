@@ -38,6 +38,15 @@
   --shadow-soft: 0 12px 32px -8px rgba(23, 23, 23, 0.06);
 }
 
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.animate-spin {
+  animation: spin 1s linear infinite;
+}
+
 * {
   box-sizing: border-box;
   margin: 0;

@@ -1,113 +1,226 @@
-import React, { useState, useEffect } from 'react';
-import { 
-  BarChart3, 
-  Search, 
-  Filter, 
-  CheckCircle2, 
-  Clock, 
-  ShieldAlert, 
-  Info, 
-  Eye, 
-  X, 
-  Award,
+import React, { useState, useEffect, useCallback } from 'react';
+import {
+  BarChart3,
+  Search,
+  CheckCircle2,
+  Clock,
+  ShieldAlert,
+  Eye,
+  X,
   AlertTriangle,
-  Sparkles,
-  Layers
+  AlertCircle,
+  Send
 } from 'lucide-react';
 import FacultySidebar from '../../components/FacultySidebar';
 import { quizService, resultsService } from '../../services/api';
+
+function getStatusBadgeClass(status) {
+  if (status === 'completed') return 'badge-mint';
+  if (status === 'terminated-malpractice') return 'badge-pink';
+  if (status === 'expired') return 'badge-yellow';
+  return 'badge-lavender';
+}
+
+function formatStatusLabel(sub) {
+  if (sub.status === 'completed') {
+    if (sub.submissionReason === 'time-expired' || sub.submissionReason === 'auto-submit') {
+      return 'AUTO-SUBMITTED';
+    }
+    return 'COMPLETED';
+  }
+  return (sub.status || 'unknown').replace(/-/g, ' ').toUpperCase();
+}
 
 export default function QuizResults() {
   const [quizzes, setQuizzes] = useState([]);
   const [selectedQuizId, setSelectedQuizId] = useState('');
   const [submissions, setSubmissions] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const [summary, setSummary] = useState(null);
+  const [quizTitle, setQuizTitle] = useState('');
+  const [resultsReleased, setResultsReleased] = useState(false);
+  const [releasing, setReleasing] = useState(false);
+
+  const [loadingQuizzes, setLoadingQuizzes] = useState(true);
+  const [loadingResults, setLoadingResults] = useState(false);
+  const [error, setError] = useState(null);
+
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
 
   // Attempt detail modal
   const [selectedSubmission, setSelectedSubmission] = useState(null);
+  const [attemptDetails, setAttemptDetails] = useState(null);
+  const [loadingDetails, setLoadingDetails] = useState(false);
 
-  // Load quizzes and submissions
+  // Load quizzes owned by faculty (or all for admin)
   useEffect(() => {
-    const init = async () => {
+    const loadQuizzes = async () => {
       try {
-        setLoading(true);
-        const quizRes = await quizService.getQuizzes();
-        if (quizRes && quizRes.data) {
-          setQuizzes(quizRes.data);
-          if (quizRes.data.length > 0) {
-            setSelectedQuizId(quizRes.data[0]._id);
-          }
-        }
-        const subRes = await resultsService.getQuizSubmissions();
-        if (subRes && subRes.data) {
-          setSubmissions(subRes.data);
+        setLoadingQuizzes(true);
+        setError(null);
+        const quizRes = await quizService.getQuizzes({ limit: 100 });
+        const list = quizRes?.data || [];
+        setQuizzes(list);
+        if (list.length > 0) {
+          setSelectedQuizId(list[0]._id);
+        } else {
+          setSelectedQuizId('');
+          setSubmissions([]);
+          setSummary(null);
         }
       } catch (err) {
-        console.error('Error loading results:', err);
+        setError(err.response?.data?.message || 'Failed to load quizzes from server.');
+        setQuizzes([]);
       } finally {
-        setLoading(false);
+        setLoadingQuizzes(false);
       }
     };
-    init();
+    loadQuizzes();
   }, []);
 
-  // Filter submissions
-  const filteredSubmissions = submissions.filter((sub) => {
-    const matchesQuiz = !selectedQuizId || sub.quizId === selectedQuizId;
-    const matchesStatus = statusFilter === 'all' || sub.status === statusFilter;
-    const q = searchQuery.toLowerCase();
-    const matchesSearch = 
-      !q || 
-      sub.studentName.toLowerCase().includes(q) || 
-      sub.usn.toLowerCase().includes(q);
-    return matchesQuiz && matchesStatus && matchesSearch;
-  });
+  // Load live results & analytics whenever selectedQuizId, statusFilter, or searchQuery changes
+  const fetchResults = useCallback(async () => {
+    if (!selectedQuizId) {
+      setSubmissions([]);
+      setSummary(null);
+      setQuizTitle('');
+      setResultsReleased(false);
+      return;
+    }
 
-  // Calculate metrics
-  const totalCount = filteredSubmissions.length;
-  const avgScore = totalCount > 0 
-    ? Math.round(filteredSubmissions.reduce((acc, s) => acc + s.percentage, 0) / totalCount)
-    : 0;
-  const cleanFocusCount = filteredSubmissions.filter((s) => s.focusEvents?.tabSwitches === 0).length;
+    try {
+      setLoadingResults(true);
+      setError(null);
+      const params = { limit: 100 };
+      if (statusFilter !== 'all') params.status = statusFilter;
+      if (searchQuery.trim()) params.search = searchQuery.trim();
+
+      const res = await resultsService.getQuizResults(selectedQuizId, params);
+      const payload = res?.data;
+      if (payload) {
+        setSubmissions(payload.submissions || []);
+        setSummary(payload.summary || null);
+        setQuizTitle(payload.quizTitle || '');
+        setResultsReleased(Boolean(payload.resultsReleased));
+      } else {
+        setSubmissions([]);
+        setSummary(null);
+      }
+    } catch (err) {
+      setError(err.response?.data?.message || 'Failed to load assessment results.');
+      setSubmissions([]);
+      setSummary(null);
+    } finally {
+      setLoadingResults(false);
+    }
+  }, [selectedQuizId, statusFilter, searchQuery]);
+
+  useEffect(() => {
+    fetchResults();
+  }, [fetchResults]);
+
+  const handleOpenAudit = async (sub) => {
+    setSelectedSubmission(sub);
+    setAttemptDetails(null);
+    try {
+      setLoadingDetails(true);
+      const res = await resultsService.getAttemptDetails(selectedQuizId, sub._id);
+      if (res?.data) {
+        setAttemptDetails(res.data);
+      }
+    } catch (err) {
+      console.error('Failed to load attempt audit details:', err);
+    } finally {
+      setLoadingDetails(false);
+    }
+  };
+
+  const handleReleaseResults = async () => {
+    if (!selectedQuizId || resultsReleased || releasing) return;
+    try {
+      setReleasing(true);
+      await resultsService.releaseQuizResults(selectedQuizId);
+      setResultsReleased(true);
+    } catch (err) {
+      setError(err.response?.data?.message || 'Failed to release assessment results.');
+    } finally {
+      setReleasing(false);
+    }
+  };
+
+  // Authoritative cohort metrics from backend summary (never fabricated)
+  const totalParticipants = summary?.totalParticipants ?? 0;
+  const completedCount = summary?.completedCount ?? 0;
+  const avgPercentage = completedCount > 0 ? summary.averagePercentage : null;
+  const cleanFocusRate =
+    totalParticipants > 0
+      ? `${Math.round(((summary?.cleanFocusCount ?? 0) / totalParticipants) * 100)}%`
+      : '—';
+
+  const isLoading = loadingQuizzes || loadingResults;
 
   return (
     <div style={{ display: 'flex', minHeight: '100vh', backgroundColor: 'var(--bg-cream)' }}>
       <FacultySidebar />
 
       <main style={{ flex: 1, padding: '24px 32px 48px 24px', maxWidth: '1360px', overflowY: 'auto' }}>
-        
+
         {/* Top Header */}
-        <div style={{ marginBottom: '24px' }}>
-          <div className="badge-pill badge-yellow" style={{ marginBottom: '8px' }}>
-            ACADEMIC AUDIT & EVALUATION
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', flexWrap: 'wrap', gap: '16px', marginBottom: '24px' }}>
+          <div>
+            <div className="badge-pill badge-yellow" style={{ marginBottom: '8px' }}>
+              ACADEMIC AUDIT & EVALUATION
+            </div>
+            <h1 className="text-editorial-lg" style={{ fontSize: '2rem', color: 'var(--dark-text)' }}>
+              Assessment Submissions & Focus Telemetry
+            </h1>
+            <p style={{ color: 'var(--muted-text)', fontSize: '0.92rem' }}>
+              Review candidate grades, completion time windows, and unverified focus interruption audit logs.
+            </p>
           </div>
-          <h1 className="text-editorial-lg" style={{ fontSize: '2rem', color: 'var(--dark-text)' }}>
-            Assessment Submissions & Focus Telemetry
-          </h1>
-          <p style={{ color: 'var(--muted-text)', fontSize: '0.92rem' }}>
-            Review candidate grades, completion time windows, and unverified focus interruption audit logs.
-          </p>
+
+          {selectedQuizId && (
+            <button
+              type="button"
+              onClick={handleReleaseResults}
+              disabled={resultsReleased || releasing || totalParticipants === 0}
+              className={`btn-neo ${resultsReleased ? 'btn-white' : 'btn-cobalt'}`}
+              style={{ padding: '10px 18px', fontSize: '0.85rem' }}
+            >
+              {resultsReleased ? (
+                <>
+                  <CheckCircle2 size={16} />
+                  <span>Results Released</span>
+                </>
+              ) : (
+                <>
+                  <Send size={16} />
+                  <span>{releasing ? 'Releasing...' : 'Release Results to Students'}</span>
+                </>
+              )}
+            </button>
+          )}
         </div>
 
-        {/* Temporary Mock Data Notice Banner (Backend Preparation) */}
-        <div style={{
-          display: 'flex',
-          alignItems: 'flex-start',
-          gap: '12px',
-          padding: '16px 20px',
-          backgroundColor: '#FFFBE6',
-          border: '2px solid #FFE58F',
-          borderRadius: '16px',
-          marginBottom: '28px',
-          boxShadow: 'var(--shadow-neo-sm)'
-        }}>
-          <Info size={22} color="#D48806" style={{ flexShrink: 0, marginTop: '2px' }} />
-          <div style={{ fontSize: '0.85rem', color: '#595959', lineHeight: 1.5 }}>
-            <strong style={{ color: '#D48806' }}>[TEMPORARY_MOCK_DATA] Backend Integration Notice:</strong> The backend submission evaluation endpoints are scheduled for deployment in Phase 6. The records shown below represent structured student telemetry and grading records to validate the complete UI workflow without fake HTTP mocks.
+        {/* Error Banner */}
+        {error && (
+          <div style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '10px',
+            padding: '14px 18px',
+            backgroundColor: '#FFEBEB',
+            border: '2px solid #FF5252',
+            borderRadius: '14px',
+            color: '#D32F2F',
+            fontSize: '0.88rem',
+            fontWeight: 600,
+            marginBottom: '24px'
+          }}>
+            <AlertCircle size={20} style={{ flexShrink: 0 }} />
+            <span>{error}</span>
           </div>
-        </div>
+        )}
 
         {/* Metric Cards Row */}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '20px', marginBottom: '28px' }}>
@@ -116,10 +229,10 @@ export default function QuizResults() {
               Candidate Submissions
             </div>
             <div className="text-editorial-lg" style={{ fontSize: '2.2rem', marginTop: '4px' }}>
-              {totalCount}
+              {totalParticipants}
             </div>
             <div style={{ fontSize: '0.78rem', color: 'var(--muted-text)', marginTop: '4px' }}>
-              Finalized exam attempts recorded
+              {completedCount} finalized of {totalParticipants} recorded attempt{totalParticipants === 1 ? '' : 's'}
             </div>
           </div>
 
@@ -128,10 +241,10 @@ export default function QuizResults() {
               Cohort Average Grade
             </div>
             <div className="text-editorial-lg" style={{ fontSize: '2.2rem', color: 'var(--primary-cobalt)', marginTop: '4px' }}>
-              {avgScore}%
+              {avgPercentage !== null ? `${avgPercentage}%` : '—'}
             </div>
             <div style={{ fontSize: '0.78rem', color: 'var(--muted-text)', marginTop: '4px' }}>
-              Weighted assessment average
+              {completedCount > 0 ? `Mean score: ${summary.averageScore} pts` : 'No finalized attempts yet'}
             </div>
           </div>
 
@@ -140,17 +253,19 @@ export default function QuizResults() {
               Zero-Interruption Rate
             </div>
             <div className="text-editorial-lg" style={{ fontSize: '2.2rem', color: '#0B683B', marginTop: '4px' }}>
-              {totalCount > 0 ? `${Math.round((cleanFocusCount / totalCount) * 100)}%` : '100%'}
+              {cleanFocusRate}
             </div>
             <div style={{ fontSize: '0.78rem', color: 'var(--muted-text)', marginTop: '4px' }}>
-              Candidates with uninterrupted fullscreen focus
+              {totalParticipants > 0
+                ? `${summary?.cleanFocusCount ?? 0} of ${totalParticipants} candidates with zero focus events`
+                : 'No focus telemetry recorded yet'}
             </div>
           </div>
         </div>
 
         {/* Results Data Container */}
         <div className="card-neo" style={{ backgroundColor: '#FFFFFF', padding: '32px' }}>
-          
+
           {/* Controls Bar */}
           <div style={{
             display: 'flex',
@@ -168,15 +283,19 @@ export default function QuizResults() {
               <select
                 value={selectedQuizId}
                 onChange={(e) => setSelectedQuizId(e.target.value)}
+                disabled={quizzes.length === 0}
                 className="input-neo"
                 style={{ width: 'auto', minWidth: '280px', padding: '8px 14px', fontSize: '0.85rem' }}
               >
-                <option value="">All Quizzes ({quizzes.length})</option>
-                {quizzes.map((q) => (
-                  <option key={q._id} value={q._id}>
-                    {q.title}
-                  </option>
-                ))}
+                {quizzes.length === 0 ? (
+                  <option value="">No quizzes available (0)</option>
+                ) : (
+                  quizzes.map((q) => (
+                    <option key={q._id} value={q._id}>
+                      {q.title}
+                    </option>
+                  ))
+                )}
               </select>
             </div>
 
@@ -185,13 +304,15 @@ export default function QuizResults() {
               <select
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value)}
+                disabled={!selectedQuizId}
                 className="input-neo"
                 style={{ width: 'auto', padding: '8px 14px', fontSize: '0.85rem' }}
               >
                 <option value="all">All Statuses</option>
-                <option value="submitted">Submitted Cleanly</option>
-                <option value="auto_submitted">Auto-Submitted (Timeout)</option>
-                <option value="in_progress">In Progress</option>
+                <option value="completed">Completed</option>
+                <option value="in-progress">In Progress</option>
+                <option value="terminated-malpractice">Terminated (Proctor)</option>
+                <option value="expired">Expired</option>
               </select>
 
               <div style={{ position: 'relative', minWidth: '220px' }}>
@@ -200,6 +321,7 @@ export default function QuizResults() {
                   placeholder="Search name or USN..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
+                  disabled={!selectedQuizId}
                   className="input-neo"
                   style={{ paddingLeft: '36px', paddingRight: '12px', paddingTop: '8px', paddingBottom: '8px', fontSize: '0.85rem' }}
                 />
@@ -209,11 +331,25 @@ export default function QuizResults() {
           </div>
 
           {/* Submissions Table */}
-          {loading ? (
+          {isLoading ? (
             <div style={{ textAlign: 'center', padding: '60px 20px', color: 'var(--muted-text)', fontWeight: 600 }}>
               Loading candidate examination records...
             </div>
-          ) : filteredSubmissions.length === 0 ? (
+          ) : quizzes.length === 0 ? (
+            <div style={{
+              textAlign: 'center',
+              padding: '48px 20px',
+              backgroundColor: 'var(--bg-cream)',
+              borderRadius: '16px',
+              border: '2px dashed var(--border-dark)'
+            }}>
+              <BarChart3 size={40} style={{ color: 'var(--muted-text)', marginBottom: '10px' }} />
+              <h4 style={{ fontFamily: 'var(--font-display)', fontSize: '1.2rem', marginBottom: '4px' }}>No Quizzes Found</h4>
+              <p style={{ fontSize: '0.85rem', color: 'var(--muted-text)' }}>
+                Create and publish an assessment in the Quiz Management workspace to view student submissions and analytics.
+              </p>
+            </div>
+          ) : submissions.length === 0 ? (
             <div style={{
               textAlign: 'center',
               padding: '48px 20px',
@@ -224,7 +360,9 @@ export default function QuizResults() {
               <BarChart3 size={40} style={{ color: 'var(--muted-text)', marginBottom: '10px' }} />
               <h4 style={{ fontFamily: 'var(--font-display)', fontSize: '1.2rem', marginBottom: '4px' }}>No Submissions Found</h4>
               <p style={{ fontSize: '0.85rem', color: 'var(--muted-text)' }}>
-                {searchQuery ? `No candidates matching "${searchQuery}"` : 'Candidate submissions will appear here once students complete their exams.'}
+                {searchQuery || statusFilter !== 'all'
+                  ? 'No candidates match the active search or status filter.'
+                  : 'Candidate submissions will appear here once students attempt this assessment.'}
               </p>
             </div>
           ) : (
@@ -242,8 +380,12 @@ export default function QuizResults() {
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredSubmissions.map((sub) => {
-                    const tabSwitches = sub.focusEvents?.tabSwitches || 0;
+                  {submissions.map((sub) => {
+                    const totalEvents =
+                      (sub.focusEvents?.tabSwitches || 0) +
+                      (sub.focusEvents?.windowBlurs || 0) +
+                      (sub.focusEvents?.fullscreenExits || 0) +
+                      (sub.focusEvents?.other || 0);
                     return (
                       <tr
                         key={sub._id}
@@ -268,10 +410,8 @@ export default function QuizResults() {
                           </div>
                         </td>
                         <td style={{ padding: '14px 16px' }}>
-                          <span className={`badge-pill ${
-                            sub.status === 'submitted' ? 'badge-mint' : sub.status === 'auto_submitted' ? 'badge-yellow' : 'badge-lavender'
-                          }`} style={{ fontSize: '0.7rem', padding: '2px 8px' }}>
-                            {sub.status.replace('_', ' ').toUpperCase()}
+                          <span className={`badge-pill ${getStatusBadgeClass(sub.status)}`} style={{ fontSize: '0.7rem', padding: '2px 8px' }}>
+                            {formatStatusLabel(sub)}
                           </span>
                         </td>
                         <td style={{ padding: '14px 16px', fontSize: '0.85rem', color: 'var(--muted-text)' }}>
@@ -280,11 +420,11 @@ export default function QuizResults() {
                             <span>{sub.durationTakenMinutes} mins</span>
                           </div>
                           <div style={{ fontSize: '0.72rem', color: 'var(--light-muted)', marginTop: '2px' }}>
-                            {new Date(sub.submittedAt).toLocaleTimeString()}
+                            {sub.submittedAt ? new Date(sub.submittedAt).toLocaleTimeString() : 'In progress'}
                           </div>
                         </td>
                         <td style={{ padding: '14px 16px' }}>
-                          {tabSwitches === 0 ? (
+                          {totalEvents === 0 ? (
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.78rem', color: '#0B683B', fontWeight: 700 }}>
                               <CheckCircle2 size={14} /> Clean Focus
                             </span>
@@ -302,13 +442,13 @@ export default function QuizResults() {
                               fontWeight: 700
                             }}>
                               <ShieldAlert size={13} />
-                              {tabSwitches} Focus Interruption{tabSwitches > 1 ? 's' : ''}
+                              {totalEvents} Focus Event{totalEvents > 1 ? 's' : ''}
                             </span>
                           )}
                         </td>
                         <td style={{ padding: '14px 16px' }}>
                           <button
-                            onClick={() => setSelectedSubmission(sub)}
+                            onClick={() => handleOpenAudit(sub)}
                             className="btn-neo btn-white"
                             style={{ padding: '4px 10px', fontSize: '0.75rem' }}
                           >
@@ -342,13 +482,15 @@ export default function QuizResults() {
         }}>
           <div className="card-neo" style={{
             backgroundColor: '#FFFFFF',
-            maxWidth: '560px',
+            maxWidth: '640px',
             width: '100%',
+            maxHeight: '90vh',
+            overflowY: 'auto',
             padding: '36px',
             position: 'relative'
           }}>
             <button
-              onClick={() => setSelectedSubmission(null)}
+              onClick={() => { setSelectedSubmission(null); setAttemptDetails(null); }}
               style={{ position: 'absolute', top: '18px', right: '18px', background: 'transparent', border: 'none', cursor: 'pointer' }}
             >
               <X size={20} />
@@ -361,7 +503,7 @@ export default function QuizResults() {
               {selectedSubmission.studentName}
             </h3>
             <div style={{ fontSize: '0.85rem', color: 'var(--muted-text)', marginBottom: '20px' }}>
-              USN: <strong>{selectedSubmission.usn}</strong> • Assessment: {selectedSubmission.quizTitle}
+              USN: <strong>{selectedSubmission.usn}</strong> • Assessment: {quizTitle || 'Selected Quiz'}
             </div>
 
             {/* Score Pill */}
@@ -403,17 +545,55 @@ export default function QuizResults() {
               }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                   <span style={{ color: 'var(--muted-text)' }}>Tab Switch Events:</span>
-                  <strong>{selectedSubmission.focusEvents?.tabSwitches || 0}</strong>
+                  <strong>{attemptDetails?.telemetry?.summary?.tabSwitches ?? selectedSubmission.focusEvents?.tabSwitches ?? 0}</strong>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                   <span style={{ color: 'var(--muted-text)' }}>Window Blur / Loss of Focus:</span>
-                  <strong>{selectedSubmission.focusEvents?.windowBlurs || 0}</strong>
+                  <strong>{attemptDetails?.telemetry?.summary?.windowBlurs ?? selectedSubmission.focusEvents?.windowBlurs ?? 0}</strong>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                   <span style={{ color: 'var(--muted-text)' }}>Fullscreen Window Exits:</span>
-                  <strong>{selectedSubmission.focusEvents?.fullscreenExits || 0}</strong>
+                  <strong>{attemptDetails?.telemetry?.summary?.fullscreenExits ?? selectedSubmission.focusEvents?.fullscreenExits ?? 0}</strong>
                 </div>
               </div>
+            </div>
+
+            {/* Question-by-Question Audit Breakdown */}
+            <div style={{ marginBottom: '20px' }}>
+              <div style={{ fontSize: '0.8rem', fontWeight: 800, textTransform: 'uppercase', marginBottom: '8px' }}>
+                Evaluated Responses
+              </div>
+              {loadingDetails ? (
+                <div style={{ fontSize: '0.82rem', color: 'var(--muted-text)', padding: '12px 0' }}>
+                  Loading question-by-question audit...
+                </div>
+              ) : attemptDetails?.questions?.length > 0 ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '220px', overflowY: 'auto' }}>
+                  {attemptDetails.questions.map((q, idx) => (
+                    <div key={q.questionId || idx} style={{
+                      padding: '10px 12px',
+                      borderRadius: '10px',
+                      border: '1.5px solid var(--border-subtle)',
+                      backgroundColor: '#FFFFFF',
+                      fontSize: '0.8rem'
+                    }}>
+                      <div style={{ fontWeight: 700, marginBottom: '4px' }}>
+                        Q{idx + 1}. {q.questionText}
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--muted-text)' }}>
+                        <span>Selected: <strong>{q.selectedOptionId || 'Unanswered'}</strong></span>
+                        <span style={{ fontWeight: 700, color: q.isCorrect ? '#0B683B' : '#CF1322' }}>
+                          {q.marksAwarded} / {q.marks || 0} pts
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div style={{ fontSize: '0.82rem', color: 'var(--muted-text)' }}>
+                  No question responses recorded for this attempt.
+                </div>
+              )}
             </div>
 
             {/* Academic Policy Reminder (Security Requirement 6) */}
@@ -438,7 +618,7 @@ export default function QuizResults() {
 
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
               <button
-                onClick={() => setSelectedSubmission(null)}
+                onClick={() => { setSelectedSubmission(null); setAttemptDetails(null); }}
                 className="btn-neo btn-dark"
                 style={{ padding: '8px 18px', fontSize: '0.85rem' }}
               >
@@ -453,4 +633,3 @@ export default function QuizResults() {
     </div>
   );
 }
-

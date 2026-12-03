@@ -8,11 +8,22 @@ const connectDB = require('../config/db');
 const { User } = require('../models');
 
 async function seedAdmin() {
+  const resetPassword = process.argv.includes('--reset-password');
   console.log('🌱 Starting Super Admin account seeding process...');
 
   const adminName = process.env.ADMIN_NAME || 'System Administrator';
   const adminEmail = process.env.ADMIN_EMAIL || 'admin@college.edu';
-  const adminPassword = process.env.ADMIN_PASSWORD || 'AdminInitialPassword123!';
+  const rawEnvPassword = process.env.ADMIN_PASSWORD;
+
+  if (rawEnvPassword !== undefined && rawEnvPassword.trim().length > 0 && rawEnvPassword.length < 6) {
+    console.error('❌ Error: ADMIN_PASSWORD in server/.env must be at least 6 characters long.');
+    process.exit(1);
+  }
+
+  const adminPassword =
+    rawEnvPassword && rawEnvPassword.trim().length > 0
+      ? rawEnvPassword
+      : 'AdminInitialPassword123!';
 
   // Connect to database
   const conn = await connectDB();
@@ -28,7 +39,15 @@ async function seedAdmin() {
 
     if (existingAdmin) {
       console.log(`ℹ️  Admin account already exists in database: ${existingAdmin.email}`);
-      console.log('   No duplicate admin created. Seeder finished cleanly.');
+      if (resetPassword) {
+        existingAdmin.password = adminPassword;
+        existingAdmin.isPasswordTemporary = false;
+        existingAdmin.accountStatus = 'active';
+        await existingAdmin.save();
+        console.log('🔐 Existing Super Admin password updated securely from ADMIN_PASSWORD.');
+      } else {
+        console.log('   No duplicate admin created. Seeder finished cleanly.');
+      }
       await mongoose.connection.close();
       process.exit(0);
     }

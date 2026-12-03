@@ -1,4 +1,26 @@
+const dns = require('dns');
 const mongoose = require('mongoose');
+
+/**
+ * Ensure SRV DNS resolution works for mongodb+srv:// URIs on Windows/networks
+ * where Node's c-ares default DNS server refuses SRV queries (ECONNREFUSED).
+ */
+const ensureSrvDnsResolution = async (mongoURI) => {
+  if (!mongoURI || !mongoURI.startsWith('mongodb+srv://')) return;
+
+  try {
+    const afterProto = mongoURI.slice('mongodb+srv://'.length);
+    const atIdx = afterProto.lastIndexOf('@');
+    const hostPart = (atIdx >= 0 ? afterProto.slice(atIdx + 1) : afterProto).split('/')[0].split('?')[0];
+    if (!hostPart) return;
+
+    await dns.promises.resolveSrv(`_mongodb._tcp.${hostPart}`);
+  } catch (err) {
+    if (err && (err.code === 'ECONNREFUSED' || err.code === 'ETIMEOUT' || err.code === 'ESERVFAIL')) {
+      dns.setServers(['8.8.8.8', '1.1.1.1']);
+    }
+  }
+};
 
 /**
  * Connect to MongoDB safely with error handling and retry guidance.
@@ -12,6 +34,8 @@ const connectDB = async () => {
       console.warn('   Please set MONGODB_URI in server/.env (e.g. MongoDB Atlas connection string).');
       return null;
     }
+
+    await ensureSrvDnsResolution(mongoURI);
 
     // Connect with Mongoose (5 second timeout so app remains responsive if DB is offline)
     const conn = await mongoose.connect(mongoURI, {

@@ -156,11 +156,37 @@ async function recalculateQuizTotalMarks(quizId) {
   }
 
   const validation = await validateSubsetMarksConsistency(quizId);
-  if (!validation.valid) {
-    throw new Error(validation.message);
-  }
+  let newTotalMarks = validation.totalMarks || 0;
+  let mode = validation.questionCount === 0 ? 'empty' : validation.isSubset ? 'subset' : 'full';
 
-  const newTotalMarks = validation.totalMarks || 0;
+  if (!validation.valid) {
+    // Allow building a draft quiz's question bank incrementally even when
+    // questionsPerStudent > current questionCount (publish still enforces full count).
+    const allocation = Number(quiz.questionsPerStudent || 0);
+    const isDraftUnderfilled =
+      quiz.status === 'draft' &&
+      allocation > 0 &&
+      validation.questionCount < allocation;
+
+    if (!isDraftUnderfilled) {
+      throw new Error(validation.message);
+    }
+
+    if (validation.questionCount > 0) {
+      const questions = await Question.find({ quizId }).select('marks');
+      const baselineMark = questions[0].marks;
+      if (questions.some((q) => q.marks !== baselineMark)) {
+        throw new Error(
+          'All questions in the question bank must have identical marks when subset allocation is enabled to guarantee equal maximum possible scores for all students'
+        );
+      }
+      newTotalMarks = allocation * baselineMark;
+      mode = 'subset';
+    } else {
+      newTotalMarks = 0;
+      mode = 'empty';
+    }
+  }
 
   // Persist updated total marks on Quiz document
   await Quiz.findByIdAndUpdate(
@@ -172,7 +198,7 @@ async function recalculateQuizTotalMarks(quizId) {
   return {
     totalMarks: newTotalMarks,
     questionCount: validation.questionCount,
-    mode: validation.questionCount === 0 ? 'empty' : validation.isSubset ? 'subset' : 'full',
+    mode,
   };
 }
 

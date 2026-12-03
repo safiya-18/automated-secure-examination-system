@@ -72,10 +72,10 @@ export default function FacultySidebar() {
               letterSpacing: '-0.02em',
               color: '#FFFFFF'
             }}>
-              ASES<span style={{ color: 'var(--accent-yellow)' }}>.</span>
+              QUIX<span style={{ color: 'var(--accent-yellow)' }}>.</span>
             </div>
             <div style={{ fontSize: '0.72rem', textTransform: 'uppercase', letterSpacing: '0.08em', color: '#A59EC2' }}>
-              EXAMINATION PORTAL
+              SMART EXAMS. SECURE ASSESSMENTS.
             </div>
           </div>
         </div>

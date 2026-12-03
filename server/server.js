@@ -1,7 +1,8 @@
+const path = require('path');
 const dotenv = require('dotenv');
 
 // Load environment variables before anything else
-dotenv.config();
+dotenv.config({ path: path.resolve(__dirname, '.env') });
 
 const app = require('./src/app');
 const connectDB = require('./src/config/db');
